@@ -2,7 +2,7 @@
 
 **Hands-free RGB webcam face unlock for Windows 11.**
 
-WindowsLook (formerly *Glance*) is an open-source Windows 11 V2 Credential Provider and local biometric authentication utility. Powered by OpenVINO and OpenCV, it brings fast, offline facial recognition to standard RGB webcams—no specialized infrared (IR) Windows Hello camera required.
+WindowsLook is an open-source Windows 11 V2 Credential Provider and local biometric authentication utility. Powered by OpenVINO and OpenCV, it brings fast, offline facial recognition to standard RGB webcams—no specialized infrared (IR) Windows Hello camera required.
 
 ---
 
