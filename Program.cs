@@ -470,7 +470,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         bool idle = !locked && !suspended && scanner == null && !verifying;
         verify.Enabled = idle; setPwd.Enabled = idle && Valid; toggleFaceId.Enabled = idle && Valid; enroll.Enabled = idle && Valid; test.Enabled = idle && Valid; clear.Enabled = idle && Valid; camera.Enabled = idle && Valid; cpuOnly.Enabled = idle && Valid; pillEnabled.Enabled = idle && Valid; revoke.Enabled = !locked && !suspended && Valid;
         trayVerify.Enabled=verify.Enabled; trayEnroll.Enabled=enroll.Enabled; trayTest.Enabled=test.Enabled; trayCancel.Enabled=scanner!=null && !locked && !suspended;
-        if(!locked && !suspended && pillEnabled.Checked && scanner!=null) {
+        if(!locked && !suspended && pillEnabled.Checked && (scanner!=null || verifying)) {
             pill.SetStatus(enrollmentActive ? "Face enrollment" : "Face diagnostic", enrollmentActive ? "Follow the pose guide\nHold still to capture" : "Looking for your face\nLocal recognition");
             if(!pill.Visible) { pill.BeginPreviewScan(); pill.Show(); }
         } else if(resultVisible && !locked && !suspended && Valid && pillEnabled.Checked && !verifying) {
@@ -478,7 +478,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         } else { ClearResult(); if(pill.Visible) pill.Hide(); }
         UpdateRefreshTimer();
     }
-    void ClearResult() { resultHold.Stop(); resultVisible=false; if(scanner==null) { pill.Hide(); pill.ResetPreviewMotion(); } }
+    void ClearResult() { resultHold.Stop(); resultVisible=false; if(scanner==null && !verifying) { pill.Hide(); pill.ResetPreviewMotion(); } }
     void DisplayResult(bool completed,bool enrollment) {
         if(!pillEnabled.Checked || locked || suspended || !Valid || exiting) return;
         resultVisible=true;
@@ -1036,6 +1036,7 @@ public static System.Threading.Tasks.Task<bool> MatchSystemFaceAsync() =>
         }
     }
 }
+
 
 
 
