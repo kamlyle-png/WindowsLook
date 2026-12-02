@@ -32,7 +32,7 @@ sealed class MainForm : Form {
     readonly System.Windows.Forms.Timer resultHold = new() { Interval=900 };
     bool resultVisible;
     readonly ToolTip hints = new() { AutoPopDelay=20000, InitialDelay=400, ReshowDelay=120, ShowAlways=true };
-    bool exiting, enrollmentActive;
+    bool exiting, enrollmentActive, diagnosticActive;
     DateTimeOffset? verifiedUtc; long verifiedTick; int failures; int generation;
     bool locked, wakePending, verifying, suspended; Process? scanner;
     string Root => AppContext.BaseDirectory;
@@ -391,8 +391,8 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
             }
         };
         verify.Click += async (_,_) => await VerifyAsync(); enroll.Click += async (_,_) => { Write("Launching SYSTEM lock-screen face enrollment..."); bool sysOk = await WindowsLookVaultClient.EnrollSystemFaceAsync(); Write(sysOk ? "SYSTEM lock-screen face profile saved." : "SYSTEM face enrollment cancelled or failed (ensure WindowsLook runs as Admin)."); RefreshState(); }; test.Click += async (_,_) => {
-    if (!Valid || locked || suspended || verifying) return;
-    verifying = true;
+    if (!Valid || locked || suspended || verifying || diagnosticActive) return;
+    diagnosticActive = true;
     ClearResult();
     RefreshState();
     if (pillEnabled.Checked) {
@@ -405,7 +405,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
     try {
         matchOk = await WindowsLookVaultClient.MatchSystemFaceAsync();
     } finally {
-        verifying = false;
+        diagnosticActive = false;
         if (!IsDisposed && !Disposing && !exiting) {
             if (Valid && !locked && !suspended) DisplayResult(matchOk, false);
             RefreshState();
@@ -454,8 +454,8 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
     // are coalesced, and the timer also wakes at the earliest authorization expiry.
     void UpdateRefreshTimer() {
         if(IsDisposed || Disposing || exiting) return;
-        if(scanner==null && !verifying && !Visible && !verifiedUtc.HasValue) { timer.Stop(); return; }
-        int interval=scanner!=null || verifying ? 1000 : Visible ? 10000 : 60000;
+        if(scanner==null && !verifying && !diagnosticActive && !Visible && !verifiedUtc.HasValue) { timer.Stop(); return; }
+        int interval=scanner!=null || verifying || diagnosticActive ? 1000 : Visible ? 10000 : 60000;
         if(verifiedUtc is DateTimeOffset t) {
             double wall=(t.AddHours(24)-DateTimeOffset.UtcNow).TotalMilliseconds;
             double monotonic=86400000d-(Environment.TickCount64-verifiedTick);
@@ -467,10 +467,10 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
     void RefreshState() {
         bool faceDisabled = File.Exists(@"C:\ProgramData\WindowsLook\disabled.flag"); string next = locked || suspended ? "Session unavailable" : Valid ? $"{(faceDisabled ? "Face Unlock: DISABLED" : "Face Unlock: ENABLED")}  •  Hello verified ({Math.Max(0,24-(DateTimeOffset.UtcNow-verifiedUtc!.Value).TotalHours):F1} hrs remaining)" : $"{(faceDisabled ? "Face Unlock: DISABLED" : "Face Unlock: ENABLED")}  •  Windows Hello required";
         if(state.Text!=next) state.Text=next;
-        bool idle = !locked && !suspended && scanner == null && !verifying;
+        bool idle = !locked && !suspended && scanner == null && !verifying && !diagnosticActive;
         verify.Enabled = idle; setPwd.Enabled = idle && Valid; toggleFaceId.Enabled = idle && Valid; enroll.Enabled = idle && Valid; test.Enabled = idle && Valid; clear.Enabled = idle && Valid; camera.Enabled = idle && Valid; cpuOnly.Enabled = idle && Valid; pillEnabled.Enabled = idle && Valid; revoke.Enabled = !locked && !suspended && Valid;
         trayVerify.Enabled=verify.Enabled; trayEnroll.Enabled=enroll.Enabled; trayTest.Enabled=test.Enabled; trayCancel.Enabled=scanner!=null && !locked && !suspended;
-        if(!locked && !suspended && pillEnabled.Checked && (scanner!=null || verifying)) {
+        if(!locked && !suspended && pillEnabled.Checked && (scanner!=null || diagnosticActive)) {
             pill.SetStatus(enrollmentActive ? "Face enrollment" : "Face diagnostic", enrollmentActive ? "Follow the pose guide\nHold still to capture" : "Looking for your face\nLocal recognition");
             if(!pill.Visible) { pill.BeginPreviewScan(); pill.Show(); }
         } else if(resultVisible && !locked && !suspended && Valid && pillEnabled.Checked && !verifying) {
@@ -478,7 +478,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         } else { ClearResult(); if(pill.Visible) pill.Hide(); }
         UpdateRefreshTimer();
     }
-    void ClearResult() { resultHold.Stop(); resultVisible=false; if(scanner==null && !verifying) { pill.Hide(); pill.ResetPreviewMotion(); } }
+    void ClearResult() { resultHold.Stop(); resultVisible=false; if(scanner==null && !diagnosticActive) { pill.Hide(); pill.ResetPreviewMotion(); } }
     void DisplayResult(bool completed,bool enrollment) {
         if(!pillEnabled.Checked || locked || suspended || !Valid || exiting) return;
         resultVisible=true;
@@ -509,10 +509,24 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         if(e.Mode==PowerModes.Resume) { suspended=false; wakePending=true; Write("Wake detected. Camera test is allowed only after normal Windows unlock or manual test in the desktop."); }
         RefreshState();
     });
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool SetForegroundWindow(IntPtr hWnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr FindWindowW(string? lpClassName, string? lpWindowName);
+
     async Task VerifyAsync() {
-        if(locked || suspended || scanner!=null || verifying) return;
-        ClearResult(); verifying=true; int epoch=generation; RefreshState();
+        if(locked || suspended || scanner!=null || verifying || diagnosticActive) return;
+        ClearResult(); pill.Hide(); verifying=true; int epoch=generation; RefreshState();
         try {
+            Activate();
+            SetForegroundWindow(Handle);
+            _ = System.Threading.Tasks.Task.Run(async () => {
+                for (int i = 0; i < 15 && verifying; i++) {
+                    await System.Threading.Tasks.Task.Delay(60);
+                    IntPtr hHello = FindWindowW("Credential Dialog Xaml Host", null);
+                    if (hHello != IntPtr.Zero) { SetForegroundWindow(hHello); break; }
+                }
+            });
             var result=await UserConsentVerifierInterop.RequestVerificationForWindowAsync(Handle,"Verify your identity for the WindowsLook recognition test.");
             if(result==UserConsentVerificationResult.Verified && epoch==generation && !locked && !suspended) { verifiedUtc=DateTimeOffset.UtcNow; verifiedTick=Environment.TickCount64; failures=0; Write("Windows Hello verification succeeded. This authorizes only WindowsLook tests."); }
             else Write("Verification not renewed: "+result);
@@ -1036,6 +1050,7 @@ public static System.Threading.Tasks.Task<bool> MatchSystemFaceAsync() =>
         }
     }
 }
+
 
 
 
