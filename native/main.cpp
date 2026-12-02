@@ -567,19 +567,36 @@ overlay.SetFaceOffset(normX, normY);
                 }
             }
             int key=cv::waitKey(25)&255;if(key==27)return 3;
-        } else if (verifyOnce) {
+                } else if (verifyOnce) {
             static int vIter = 0; ++vIter;
+            static bool requireAttention = fs::exists("C:\\ProgramData\\WindowsLook\\require_attention.flag");
+            bool attentive = (!requireAttention) || (std::abs(pose.x) <= 0.24f);
+            if (valid && !attentive) {
+                frameHint = L"Look at the screen";
+            }
             overlay.SetHint(frameHint);
+            size_t bestIdx = 0;
             if(valid){
-                for(auto& k:known)score=std::max(score,dot(k,embedding));
+                for(size_t i=0; i<known.size(); ++i){
+                    float s = dot(known[i], embedding);
+                    if(s > score){ score = s; bestIdx = i; }
+                }
                 best=std::max(best,score);
             }
-            if(valid && score >= 0.44f && real >= 0.002f){
+            if(valid && attentive && score >= 0.44f && real >= 0.002f){
                 streak++;
                 if(streak>=2){
                     VLog("MATCH score=" + std::to_string(score) + " real=" + std::to_string(real));
                     cap.release();
                     overlay.SetState(WindowsLookAnimState::Found);
+                    if(score >= 0.62f && real >= 0.05f && bestIdx < known.size()){
+                        try {
+                            for(size_t d=0; d<512; ++d) known[bestIdx][d] = 0.85f * known[bestIdx][d] + 0.15f * embedding[d];
+                            known[bestIdx] = normalized(std::move(known[bestIdx]));
+                            save(known, hash);
+                            VLog("ADAPTIVE_UPDATE slot=" + std::to_string(bestIdx));
+                        } catch(...) {}
+                    }
                     Sleep(350);
                     overlay.Stop();
                     VLog("EXIT_0_OK");
@@ -589,7 +606,7 @@ overlay.SetFaceOffset(normX, normY);
                 streak = std::max(0, streak - 1);
             }
             Sleep(15);
-                        } else {
+} else {
             if(valid){
                 for(auto& k:known)score=std::max(score,dot(k,embedding));
                 best=std::max(best,score);
@@ -625,6 +642,7 @@ overlay.SetFaceOffset(normX, normY);
     lf << "EXCEPTION: " << e.what() << "\n";
     std::cerr<<e.what()<<'\n';return 4;
 }}
+
 
 
 

@@ -193,9 +193,14 @@ IFACEMETHODIMP WindowsLookCredential::UnAdvise() {
 }
 
 IFACEMETHODIMP WindowsLookCredential::SetSelected(BOOL* pbAutoLogon) {
+    InterlockedExchange(&g_cancelAuth, 0);
     EnterCriticalSection(&_cs);
     *pbAutoLogon = _bAuthenticated ? TRUE : FALSE;
-    if (!_hThread && !_bAuthenticated && InterlockedCompareExchange(&g_cancelAuth, 0, 0) == 0) {
+    if (_hThread && WaitForSingleObject(_hThread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(_hThread);
+        _hThread = nullptr;
+    }
+    if (!_hThread && !_bAuthenticated) {
         AddRef();
         _hThread = CreateThread(nullptr, 0, AuthThreadProc, this, 0, nullptr);
         if (!_hThread) {
@@ -344,7 +349,7 @@ _pProviderEvents->CredentialsChanged(_upAdviseContext);
 }
 }
 } else {
-UpdateStatus(L"Face not recognized - use password or PIN");
+UpdateStatus(L"Face not recognized - click arrow or press Enter to retry");
 }
 }
 SecureZeroMemory(resp.data(), resp.size() * sizeof(wchar_t));
@@ -360,8 +365,19 @@ CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon) {
 *pcpsiOptionalStatusIcon = CPSI_NONE;
 EnterCriticalSection(&_cs);
 if (!_bAuthenticated) {
-LeaveCriticalSection(&_cs);
-return S_OK;
+    if (_hThread && WaitForSingleObject(_hThread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(_hThread);
+        _hThread = nullptr;
+    }
+    if (!_hThread) {
+        InterlockedExchange(&g_cancelAuth, 0);
+        AddRef();
+        _hThread = CreateThread(nullptr, 0, AuthThreadProc, this, 0, nullptr);
+        if (!_hThread) Release();
+    }
+    LeaveCriticalSection(&_cs);
+    *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
+    return S_OK;
 }
 std::wstring dom = _domain;
 std::wstring usr = _username;
@@ -429,6 +445,7 @@ SHStrDupW(L"Face sign-in failed - please enter your password or PIN.", ppwszOpti
 }
 return S_OK;
 }
+
 
 
 

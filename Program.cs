@@ -27,7 +27,7 @@ sealed class MainForm : Form {
     readonly NotifyIcon tray = new() { Icon = SystemIcons.Application, Text = "WindowsLook desktop diagnostics", Visible = true };
     readonly ContextMenuStrip trayMenu = new();
     readonly ToolStripMenuItem trayVerify = new("Verify with Windows Hello"), trayEnroll = new("Enroll face profile"), trayTest = new("Run face diagnostic"), trayCancel = new("Cancel diagnostic");
-    readonly CheckBox pillEnabled = new() { Text = "Show floating scan status", Checked = true, AutoSize = true, ForeColor = Color.Gainsboro };
+    readonly CheckBox pillEnabled = new() { Text = "Show floating scan status", Checked = true, AutoSize = true, ForeColor = Color.Gainsboro }; readonly CheckBox requireAttention = new() { Text = "Require attention (looking at screen)", Checked = File.Exists(@"C:\ProgramData\WindowsLook\require_attention.flag"), AutoSize = true, ForeColor = Color.Gainsboro };
     readonly StatusPill pill = new();
     readonly System.Windows.Forms.Timer resultHold = new() { Interval=900 };
     bool resultVisible;
@@ -258,7 +258,7 @@ cardOpts.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 applyRounded(cardOpts, 8, Color.FromArgb(62, 62, 62));
 var optsRow1 = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Dock = DockStyle.Top, Margin = new Padding(0, 0, 0, 4) };
 cpuOnly.AutoSize = true; cpuOnly.UseMnemonic = false; cpuOnly.ForeColor = Color.FromArgb(230, 230, 230); cpuOnly.Font = new Font("Segoe UI", 8.75f); cpuOnly.Margin = new Padding(0, 3, 14, 0);
-pillEnabled.AutoSize = true; pillEnabled.UseMnemonic = false; pillEnabled.ForeColor = Color.FromArgb(230, 230, 230); pillEnabled.Font = new Font("Segoe UI", 8.75f); pillEnabled.Margin = new Padding(0, 3, 14, 0);
+pillEnabled.AutoSize = true; pillEnabled.UseMnemonic = false; pillEnabled.ForeColor = Color.FromArgb(230, 230, 230); pillEnabled.Font = new Font("Segoe UI", 8.75f); pillEnabled.Margin = new Padding(0, 3, 14, 0); requireAttention.AutoSize = true; requireAttention.UseMnemonic = false; requireAttention.ForeColor = Color.FromArgb(230, 230, 230); requireAttention.Font = new Font("Segoe UI", 8.75f); requireAttention.Margin = new Padding(0, 3, 14, 0);
 var cameraLabel = new Label {
 Text = "Camera Index (0 = Built-in, 1+ = USB):",
 UseMnemonic = false,
@@ -271,7 +271,7 @@ camera.Width = 56;
 camera.BackColor = Color.FromArgb(55, 55, 55);
 camera.ForeColor = Color.White;
 camera.Margin = new Padding(0, 1, 0, 0);
-optsRow1.Controls.AddRange(new Control[] { cpuOnly, pillEnabled, cameraLabel, camera });
+optsRow1.Controls.AddRange(new Control[] { cpuOnly, pillEnabled, requireAttention, cameraLabel, camera });
 var optsRow2 = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Dock = DockStyle.Top, Margin = new Padding(0) };
 foreach (var b in new[] { test, clear, revoke }) {
 b.AutoSize = true;
@@ -440,7 +440,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         var exit = new ToolStripMenuItem("Exit WindowsLook"); exit.Click += (_,_) => { exiting=true; Close(); };
         trayMenu.Items.AddRange(new ToolStripItem[]{open,new ToolStripSeparator(),trayVerify,trayEnroll,trayTest,trayCancel,new ToolStripSeparator(),exit});
         tray.ContextMenuStrip=trayMenu; tray.DoubleClick += (_,_) => OpenSettings();
-        pillEnabled.CheckedChanged += (_,_) => { if(!pillEnabled.Checked) ClearResult(); RefreshState(); };
+        pillEnabled.CheckedChanged += (_,_) => { if(!pillEnabled.Checked) ClearResult(); RefreshState(); }; requireAttention.CheckedChanged += (_,_) => { try { Directory.CreateDirectory(@"C:\ProgramData\WindowsLook"); string flag = @"C:\ProgramData\WindowsLook\require_attention.flag"; if (requireAttention.Checked) File.WriteAllText(flag, "1"); else if (File.Exists(flag)) File.Delete(flag); Write(requireAttention.Checked ? "Require attention ENABLED (must look at screen to unlock)." : "Require attention DISABLED."); } catch (Exception ex) { Write("Attention toggle error: " + ex.Message); } };
         resultHold.Tick += (_,_) => { ClearResult(); RefreshState(); };
         Resize += (_,_) => { if(WindowState==FormWindowState.Minimized) Hide(); };
         timer.Tick += (_,_) => { if(verifiedUtc.HasValue && !Valid) Invalidate("Daily verification expired."); else RefreshState(); };
@@ -468,7 +468,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         bool faceDisabled = File.Exists(@"C:\ProgramData\WindowsLook\disabled.flag"); string next = locked || suspended ? "Session unavailable" : Valid ? $"{(faceDisabled ? "Face Unlock: DISABLED" : "Face Unlock: ENABLED")}  •  Hello verified ({Math.Max(0,24-(DateTimeOffset.UtcNow-verifiedUtc!.Value).TotalHours):F1} hrs remaining)" : $"{(faceDisabled ? "Face Unlock: DISABLED" : "Face Unlock: ENABLED")}  •  Windows Hello required";
         if(state.Text!=next) state.Text=next;
         bool idle = !locked && !suspended && scanner == null && !verifying && !diagnosticActive;
-        verify.Enabled = idle; setPwd.Enabled = idle && Valid; toggleFaceId.Enabled = idle && Valid; enroll.Enabled = idle && Valid; test.Enabled = idle && Valid; clear.Enabled = idle && Valid; camera.Enabled = idle && Valid; cpuOnly.Enabled = idle && Valid; pillEnabled.Enabled = idle && Valid; revoke.Enabled = !locked && !suspended && Valid;
+        verify.Enabled = idle; setPwd.Enabled = idle && Valid; toggleFaceId.Enabled = idle && Valid; enroll.Enabled = idle && Valid; test.Enabled = idle && Valid; clear.Enabled = idle && Valid; camera.Enabled = idle && Valid; cpuOnly.Enabled = idle && Valid; pillEnabled.Enabled = idle && Valid; requireAttention.Enabled = idle && Valid; revoke.Enabled = !locked && !suspended && Valid;
         trayVerify.Enabled=verify.Enabled; trayEnroll.Enabled=enroll.Enabled; trayTest.Enabled=test.Enabled; trayCancel.Enabled=scanner!=null && !locked && !suspended;
         if(!locked && !suspended && pillEnabled.Checked && (scanner!=null || diagnosticActive)) {
             pill.SetStatus(enrollmentActive ? "Face enrollment" : "Face diagnostic", enrollmentActive ? "Follow the pose guide\nHold still to capture" : "Looking for your face\nLocal recognition");
@@ -1050,6 +1050,7 @@ public static System.Threading.Tasks.Task<bool> MatchSystemFaceAsync() =>
         }
     }
 }
+
 
 
 
