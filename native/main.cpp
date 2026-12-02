@@ -165,73 +165,101 @@ std::string correction(const Guide& guide,cv::Point2f pose) {
     if(y.empty())return x;
     return x+" / "+y;
 }
-void poseTarget(cv::Mat& canvas,const Guide& guide,bool valid,cv::Point2f pose) {
-    const cv::Point c(565,290); const int r=48;
-    const cv::Scalar dim(75,69,65), muted(180,175,167), blue(255,182,98), green(161,225,116), white(245,245,245);
-    cv::circle(canvas,c,r,dim,1,cv::LINE_AA);
-    cv::line(canvas,{c.x-r,c.y},{c.x+r,c.y},dim,1,cv::LINE_AA);
-    cv::line(canvas,{c.x,c.y-r},{c.x,c.y+r},dim,1,cv::LINE_AA);
-    cv::putText(canvas,"POSE",{c.x-20,c.y-r-16},cv::FONT_HERSHEY_SIMPLEX,.42,muted,1,cv::LINE_AA);
-    const auto t=poses[guide.count];
-    cv::Point goal=c+cv::Point(27*t.x,27*t.y);
-    if(guide.count>0)cv::arrowedLine(canvas,c,goal,blue,1,cv::LINE_AA,0,.23);
-    cv::circle(canvas,goal,9,blue,2,cv::LINE_AA);
-    if(valid) {
-        cv::Point2f d=guide.count==0?cv::Point2f(pose.x,0):pose-guide.neutral;
-        float sx=d.x/(guide.count==0?.22f:.095f)*27.f,sy=d.y/.075f*27.f;
-        float length=std::sqrt(sx*sx+sy*sy);if(length>r-5){sx*=float(r-5)/length;sy*=float(r-5)/length;}
-        cv::Point live=c+cv::Point(cvRound(sx),cvRound(sy));
-        cv::circle(canvas,live,5,guide.holding?green:white,-1,cv::LINE_AA);
+void drawFaceIdRing(cv::Mat& canvas, cv::Point center, const Guide& guide, bool valid, cv::Point2f pose, bool complete) {
+    constexpr int kTotalTicks = 60;
+    const int innerR = 168;
+    const int outerR = 190;
+    const cv::Scalar tickDim(68, 66, 64);
+    const cv::Scalar tickActive(89, 199, 52);   // Apple Face ID Green (BGR)
+    const cv::Scalar tickLeading(140, 235, 105);
+
+    // Compute continuous progress across the 8 radial poses (guide.count 1..8)
+    float radialProgress = 0.0f;
+    if (complete) {
+        radialProgress = 1.0f;
+    } else if (guide.count >= 1) {
+        radialProgress = (float(guide.count - 1) + guide.progress) / 8.0f;
     }
-    cv::circle(canvas,{c.x-39,c.y+r+18},4,blue,1,cv::LINE_AA);
-    cv::putText(canvas,"Target",{c.x-29,c.y+r+22},cv::FONT_HERSHEY_SIMPLEX,.38,muted,1,cv::LINE_AA);
-    cv::circle(canvas,{c.x-39,c.y+r+38},4,white,-1,cv::LINE_AA);
-    cv::putText(canvas,"You",{c.x-29,c.y+r+42},cv::FONT_HERSHEY_SIMPLEX,.38,muted,1,cv::LINE_AA);
+
+    // Track live head angle for interactive tick elongation
+    float liveAngle = -999.0f;
+    if (valid && guide.count >= 1) {
+        cv::Point2f d = pose - guide.neutral;
+        if (std::hypot(d.x, d.y) > 0.025f) {
+            liveAngle = std::atan2(d.y, d.x); // radians [-PI, PI]
+        }
+    }
+
+    int filledTicks = complete ? kTotalTicks : std::clamp(int(std::round(radialProgress * kTotalTicks)), 0, kTotalTicks);
+
+    for (int i = 0; i < kTotalTicks; ++i) {
+        // Start at top (-PI/2) and sweep clockwise
+        double theta = -CV_PI * 0.5 + (2.0 * CV_PI * i) / kTotalTicks;
+        double cosT = std::cos(theta);
+        double sinT = std::sin(theta);
+
+        bool isFilled = (i < filledTicks);
+        bool isHeadAligned = false;
+        if (liveAngle > -100.0f) {
+            double diff = std::atan2(std::sin(theta - liveAngle), std::cos(theta - liveAngle));
+            isHeadAligned = std::abs(diff) < 0.22;
+        }
+
+        int rStart = innerR;
+        int rEnd = outerR + ((isFilled || isHeadAligned) ? 5 : 0);
+        cv::Point p1(center.x + cvRound(cosT * rStart), center.y + cvRound(sinT * rStart));
+        cv::Point p2(center.x + cvRound(cosT * rEnd),   center.y + cvRound(sinT * rEnd));
+
+        cv::Scalar col = isFilled ? tickActive : (isHeadAligned ? tickLeading : tickDim);
+        int thickness = (isFilled || isHeadAligned) ? 3 : 2;
+        cv::line(canvas, p1, p2, col, thickness, cv::LINE_AA);
+    }
+
+    // During initial center lock (guide.count == 0), draw subtle framing brackets inside the circle
+    if (!complete && guide.count == 0) {
+        const cv::Scalar frameCol = guide.holding ? tickActive : (valid ? cv::Scalar(235, 235, 235) : cv::Scalar(110, 110, 115));
+        int bR = 112;
+        int span = 26;
+        for (int q = 0; q < 4; ++q) {
+            double startDeg = 32.0 + q * 90.0;
+            cv::ellipse(canvas, center, {bR, bR}, 0, startDeg, startDeg + span, frameCol, 3, cv::LINE_AA);
+        }
+    }
 }
+
 cv::Mat render(const cv::Mat& frame,bool enrollment,const Guide& guide,bool valid,float score,float real,const std::string& device,const std::string& spoofDevice,cv::Point2f pose,bool complete=false) {
-    cv::Mat canvas(655,640,CV_8UC3,cv::Scalar(23,21,20));
-    const cv::Scalar white(245,245,245),muted(164,159,151),blue(255,182,98),green(161,225,116),dim(75,69,65);
-    centerText(canvas,"W I N D O W S L O O K",45,.58,muted,1);
-    centerText(canvas,complete?"All set":enrollment?"Set up face profile":"Face diagnostic",88,.92,white,2);
-    const cv::Point center(320,290);const int radius=154;const int side=2*radius;
+    cv::Mat canvas(655,640,CV_8UC3,cv::Scalar(18,18,20));
+    const cv::Scalar white(248,248,250),muted(152,152,158),blue(255,182,98),green(89,199,52),dim(68,66,64);
+    centerText(canvas,"W I N D O W S L O O K",44,.54,muted,1);
+    centerText(canvas,complete?"Face ID is now set up.":enrollment?"Set Up Face ID":"Face diagnostic",88,.94,white,2);
+
+    const cv::Point center(320,285);const int radius=154;const int side=2*radius;
     cv::Mat mirror;cv::flip(frame,mirror,1);
     int sz=std::min(mirror.cols,mirror.rows);cv::Rect crop((mirror.cols-sz)/2,(mirror.rows-sz)/2,sz,sz);
     cv::Mat preview;cv::resize(mirror(crop),preview,{side,side});
     cv::Mat mask(side,side,CV_8UC1,cv::Scalar(0));cv::circle(mask,{radius,radius},radius-1,cv::Scalar(255),-1,cv::LINE_AA);
     preview.copyTo(canvas(cv::Rect(center.x-radius,center.y-radius,side,side)),mask);
-    cv::circle(canvas,center,radius+5,valid?blue:dim,1,cv::LINE_AA);
+    cv::circle(canvas,center,radius,valid?cv::Scalar(55,55,60):dim,1,cv::LINE_AA);
+
     if(enrollment){
-        for(int i=0;i<8;++i){double angle=-90+i*45;bool done=guide.count>size_t(i+1);bool current=guide.count==size_t(i+1);
-            cv::ellipse(canvas,center,{173,173},0,angle-17,angle+17,done?green:current?blue:dim,8,cv::LINE_AA);
-            if(current&&guide.progress>0)cv::ellipse(canvas,center,{173,173},0,angle-17,angle-17+34*guide.progress,green,8,cv::LINE_AA);
-        }
-        if(guide.count==0&&guide.progress>0)cv::ellipse(canvas,center,{164,164},0,-90,-90+360*guide.progress,blue,4,cv::LINE_AA);
-        if(complete)centerText(canvas,"9 of 9 captured",500,.76,green,2);
-        else {
-            poseTarget(canvas,guide,valid,pose);
-            if(guide.count>0){
-                const auto pt=poses[guide.count];
-                cv::Point2f dir(float(pt.x),float(pt.y));
-                float mag=std::sqrt(dir.x*dir.x+dir.y*dir.y);
-                if(mag>0.01f){
-                    dir.x/=mag; dir.y/=mag;
-                    cv::Point beacon=center+cv::Point(cvRound(dir.x*192),cvRound(dir.y*192));
-                    cv::circle(canvas,beacon,10,guide.holding?green:blue,-1,cv::LINE_AA);
-                    cv::circle(canvas,beacon,14,guide.holding?green:blue,2,cv::LINE_AA);
-                }
-            }
-            // A subtle oval shows where to keep the face, without obscuring the video.
-            cv::ellipse(canvas,center,{100,132},0,0,360,guide.holding?green:muted,1,cv::LINE_AA);
-            centerText(canvas,poseInstruction(poses[guide.count]),500,.72,white,2);
-            centerText(canvas,valid?correction(guide,pose):"Center one face in the circle",532,.56,guide.holding?green:blue,1);
-            centerText(canvas,std::to_string(guide.count)+" of 9 captured  |  Move slowly, then hold",560,.51,muted);
+        drawFaceIdRing(canvas, center, guide, valid, pose, complete);
+        if(complete) {
+            centerText(canvas,"First Face ID scan complete",515,.74,green,2);
+            centerText(canvas,"Saving encrypted biometric profile...",548,.52,muted,1);
+        } else if (guide.count == 0) {
+            centerText(canvas,"Position your face within the frame",512,.70,white,2);
+            centerText(canvas,valid?"Hold still to calibrate center":"Center your face in the circle",545,.54,guide.holding?green:muted,1);
+        } else {
+            centerText(canvas,"Move your head slowly to complete the circle.",512,.68,white,2);
+            std::string subHint = valid ? correction(guide,pose) : "Keep your face inside the circle";
+            centerText(canvas,subHint,545,.54,guide.holding?green:muted,1);
         }
     } else {
         centerText(canvas,valid?"Reading diagnostic frames":"Center one face in the circle",500,.70,white,2);
         centerText(canvas,"Similarity "+fmt(score)+"   |   Liveness "+fmt(real),535,.55,muted);
     }
-    centerText(canvas,"Recognition: "+device+"  |  Liveness: "+spoofDevice,603,.46,muted);
-    centerText(canvas,"Desktop research only  |  Esc to cancel",631,.45,muted);
+    centerText(canvas,"Recognition: "+device+"  |  Liveness: "+spoofDevice,605,.45,muted);
+    centerText(canvas,"Desktop research only  |  Esc to cancel",632,.44,muted);
     return canvas;
 }
 static void VLog(const std::string& msg) {
@@ -512,6 +540,7 @@ overlay.SetFaceOffset(normX, normY);
     lf << "EXCEPTION: " << e.what() << "\n";
     std::cerr<<e.what()<<'\n';return 4;
 }}
+
 
 
 
