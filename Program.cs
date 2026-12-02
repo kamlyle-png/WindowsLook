@@ -247,7 +247,7 @@ Dock = DockStyle.Top,
 AutoSize = true,
 AutoSizeMode = AutoSizeMode.GrowAndShrink,
 BackColor = Color.FromArgb(43, 43, 43),
-Padding = new Padding(14, 9, 14, 8),
+Padding = new Padding(14, 7, 14, 5),
 Margin = new Padding(0, 0, 0, 7),
 ColumnCount = 1,
 RowCount = 2
@@ -256,7 +256,7 @@ cardOpts.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 cardOpts.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 cardOpts.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 applyRounded(cardOpts, 8, Color.FromArgb(62, 62, 62));
-var optsRow1 = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 6) };
+var optsRow1 = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Dock = DockStyle.Top, Margin = new Padding(0, 0, 0, 4) };
 cpuOnly.AutoSize = true; cpuOnly.UseMnemonic = false; cpuOnly.ForeColor = Color.FromArgb(230, 230, 230); cpuOnly.Font = new Font("Segoe UI", 8.75f); cpuOnly.Margin = new Padding(0, 3, 14, 0);
 pillEnabled.AutoSize = true; pillEnabled.UseMnemonic = false; pillEnabled.ForeColor = Color.FromArgb(230, 230, 230); pillEnabled.Font = new Font("Segoe UI", 8.75f); pillEnabled.Margin = new Padding(0, 3, 14, 0);
 var cameraLabel = new Label {
@@ -272,7 +272,7 @@ camera.BackColor = Color.FromArgb(55, 55, 55);
 camera.ForeColor = Color.White;
 camera.Margin = new Padding(0, 1, 0, 0);
 optsRow1.Controls.AddRange(new Control[] { cpuOnly, pillEnabled, cameraLabel, camera });
-var optsRow2 = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, Dock = DockStyle.Top, Margin = new Padding(0) };
+var optsRow2 = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Dock = DockStyle.Top, Margin = new Padding(0) };
 foreach (var b in new[] { test, clear, revoke }) {
 b.AutoSize = true;
 b.MinimumSize = new Size(125, 29);
@@ -391,8 +391,26 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
             }
         };
         verify.Click += async (_,_) => await VerifyAsync(); enroll.Click += async (_,_) => { Write("Launching SYSTEM lock-screen face enrollment..."); bool sysOk = await WindowsLookVaultClient.EnrollSystemFaceAsync(); Write(sysOk ? "SYSTEM lock-screen face profile saved." : "SYSTEM face enrollment cancelled or failed (ensure WindowsLook runs as Admin)."); RefreshState(); }; test.Click += async (_,_) => {
+    if (!Valid || locked || suspended || verifying) return;
+    verifying = true;
+    ClearResult();
+    RefreshState();
+    if (pillEnabled.Checked) {
+        pill.SetStatus("Face diagnostic", "Looking for your face\nLocal recognition");
+        pill.BeginPreviewScan();
+        pill.Show();
+    }
     Write("Launching SYSTEM face diagnostic...");
-    bool matchOk = await WindowsLookVaultClient.MatchSystemFaceAsync();
+    bool matchOk = false;
+    try {
+        matchOk = await WindowsLookVaultClient.MatchSystemFaceAsync();
+    } finally {
+        verifying = false;
+        if (!IsDisposed && !Disposing && !exiting) {
+            if (Valid && !locked && !suspended) DisplayResult(matchOk, false);
+            RefreshState();
+        }
+    }
     Write(matchOk ? "Face diagnostic completed (match verified)." : "Face diagnostic ended without match or was cancelled.");
 };
         setPwd.Click += (_,_) => {
@@ -1018,6 +1036,7 @@ public static System.Threading.Tasks.Task<bool> MatchSystemFaceAsync() =>
         }
     }
 }
+
 
 
 
