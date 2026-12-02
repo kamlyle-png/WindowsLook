@@ -26,3 +26,8 @@ models/
 vault.bin
 disabled.flag
 *.bak
+*.pfx
+*.key
+*.pem
+.env
+ProgramData/

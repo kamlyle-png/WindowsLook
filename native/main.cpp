@@ -305,7 +305,37 @@ cv::Mat render(const cv::Mat& frame,bool enrollment,const Guide& guide,bool vali
             centerText(canvas,subHint,570,.54,hintCol,1);
         }
     } else {
-        centerText(canvas,valid?"Reading diagnostic frames":"Center one face in the circle",536,.70,white,2);
+        // Apple Face ID 60-tick diagnostic ring that fills based on live recognition similarity & match state
+        constexpr int kTotalTicks = 60;
+        const int innerR = 166;
+        const int outerR = 190;
+        static double diagSmooth = 0.0;
+        double targetDiag = 0.0;
+        bool matched = (valid && score >= 0.44f && real >= 0.002f);
+        if (valid && score > 0.0f) {
+            targetDiag = std::clamp(double(score / 0.44f), 0.15, 1.0) * kTotalTicks;
+        }
+        diagSmooth += (targetDiag - diagSmooth) * 0.28;
+        if (!valid) diagSmooth *= 0.85;
+
+        for (int i = 0; i < kTotalTicks; ++i) {
+            double theta = -CV_PI * 0.5 + (2.0 * CV_PI * i) / kTotalTicks;
+            double cosT = std::cos(theta);
+            double sinT = std::sin(theta);
+            bool isFilled = (double(i) + 0.35 <= diagSmooth);
+            double distLead = std::abs(double(i) - diagSmooth);
+            int waveBoost = (valid && distLead < 3.0) ? int(std::round((3.0 - distLead) * 2.2)) : 0;
+
+            cv::Point p1(center.x + cvRound(cosT * innerR), center.y + cvRound(sinT * innerR));
+            cv::Point p2(center.x + cvRound(cosT * (outerR + waveBoost + (isFilled ? 4 : 0))),
+                         center.y + cvRound(sinT * (outerR + waveBoost + (isFilled ? 4 : 0))));
+            cv::Scalar col = isFilled ? (matched ? green : blue) : dim;
+            cv::line(canvas, p1, p2, col, isFilled ? 3 : 2, cv::LINE_AA);
+        }
+        if (matched) {
+            drawCheckmarkBadge(canvas, {center.x, center.y + radius - 18}, 24);
+        }
+        centerText(canvas,matched?"Face Verified":(valid?"Scanning Face...":"Center your face in the circle"),536,.72,matched?green:white,2);
         centerText(canvas,"Similarity "+fmt(score)+"   |   Liveness "+fmt(real),570,.55,muted);
     }
 
@@ -592,6 +622,7 @@ overlay.SetFaceOffset(normX, normY);
     lf << "EXCEPTION: " << e.what() << "\n";
     std::cerr<<e.what()<<'\n';return 4;
 }}
+
 
 
 

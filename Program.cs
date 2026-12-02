@@ -23,8 +23,7 @@ sealed class MainForm : Form {
     readonly Button test = new() { Text = "Run face diagnostic", AutoSize = true };
     readonly Button clear = new() { Text = "Delete face profile", AutoSize = true };
     readonly Button revoke = new() { Text = "Revoke verification", AutoSize = true }; readonly Button setPwd = new() { Text = "Set unlock password", AutoSize = true }; readonly Button toggleFaceId = new() { Text = "Disable Face Unlock", AutoSize = true };
-    readonly Button preview = new() { Text = "Preview wake flow", AutoSize = true };
-    readonly Icon appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
+        readonly Icon appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
     readonly NotifyIcon tray = new() { Icon = SystemIcons.Application, Text = "WindowsLook desktop diagnostics", Visible = true };
     readonly ContextMenuStrip trayMenu = new();
     readonly ToolStripMenuItem trayVerify = new("Verify with Windows Hello"), trayEnroll = new("Enroll face profile"), trayTest = new("Run face diagnostic"), trayCancel = new("Cancel diagnostic");
@@ -244,11 +243,11 @@ sealed class MainForm : Form {
 
 // CARD 4: Camera, Inference Options & Auxiliary Tools
 var cardOpts = new TableLayoutPanel {
-Dock = DockStyle.Fill,
+Dock = DockStyle.Top,
 AutoSize = true,
 AutoSizeMode = AutoSizeMode.GrowAndShrink,
 BackColor = Color.FromArgb(43, 43, 43),
-Padding = new Padding(14, 9, 14, 9),
+Padding = new Padding(14, 9, 14, 8),
 Margin = new Padding(0, 0, 0, 7),
 ColumnCount = 1,
 RowCount = 2
@@ -273,8 +272,8 @@ camera.BackColor = Color.FromArgb(55, 55, 55);
 camera.ForeColor = Color.White;
 camera.Margin = new Padding(0, 1, 0, 0);
 optsRow1.Controls.AddRange(new Control[] { cpuOnly, pillEnabled, cameraLabel, camera });
-var optsRow2 = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, Dock = DockStyle.Fill, Margin = new Padding(0) };
-foreach (var b in new[] { test, clear, revoke, preview }) {
+var optsRow2 = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, Dock = DockStyle.Top, Margin = new Padding(0) };
+foreach (var b in new[] { test, clear, revoke }) {
 b.AutoSize = true;
 b.MinimumSize = new Size(125, 29);
 b.Padding = new Padding(10, 4, 10, 4);
@@ -358,7 +357,6 @@ hints.SetToolTip(enroll, "Capture a 9-pose face profile for lock-screen sign-in.
 hints.SetToolTip(toggleFaceId, "Temporarily disable or re-enable lock-screen Face Unlock.");
 hints.SetToolTip(test, "Run a local face recognition diagnostic.");
 hints.SetToolTip(clear, "Delete your saved face profile and password.");
-hints.SetToolTip(preview, "Preview the simulated lock-screen wake flow.");
 hints.SetToolTip(revoke, "End the current 24-hour verification window.");const string disabledFlag = @"C:\ProgramData\WindowsLook\disabled.flag";
         Action syncToggleText = () => {
             bool isDisabled = File.Exists(disabledFlag);
@@ -411,8 +409,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
             try { WindowsLookVaultClient.ClearAll(); } catch { }
             Invalidate("Verification and lock-screen vault revoked.");
         };
-        preview.Click += (_,_) => { if(locked || suspended || scanner!=null || verifying) return; ClearResult(); using var dialog=new WakePreview(appIcon); dialog.ShowDialog(this); };
-        clear.Click += (_,_) => { if(scanner != null || locked || suspended || verifying) return; if(MessageBox.Show(this,"Delete the encrypted face profile?","WindowsLook",MessageBoxButtons.YesNo) == DialogResult.Yes) { try { if (File.Exists(Profile)) File.Delete(Profile); try { WindowsLookVaultClient.ClearAll(); } catch { } Invalidate("Local & SYSTEM face profiles deleted."); } catch(Exception ex) { Write(ex.Message); } } };
+                clear.Click += (_,_) => { if(scanner != null || locked || suspended || verifying) return; if(MessageBox.Show(this,"Delete the encrypted face profile?","WindowsLook",MessageBoxButtons.YesNo) == DialogResult.Yes) { try { if (File.Exists(Profile)) File.Delete(Profile); try { WindowsLookVaultClient.ClearAll(); } catch { } Invalidate("Local & SYSTEM face profiles deleted."); } catch(Exception ex) { Write(ex.Message); } } };
         var open = new ToolStripMenuItem("Open WindowsLook"); open.Click += (_,_) => OpenSettings();
         trayVerify.Click += async (_,_) => { OpenSettings(); await VerifyAsync(); };
         trayEnroll.Click += async (_,_) => await ScanAsync(true);
@@ -453,7 +450,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         bool faceDisabled = File.Exists(@"C:\ProgramData\WindowsLook\disabled.flag"); string next = locked || suspended ? "Session unavailable" : Valid ? $"{(faceDisabled ? "Face Unlock: DISABLED" : "Face Unlock: ENABLED")}  •  Hello verified ({Math.Max(0,24-(DateTimeOffset.UtcNow-verifiedUtc!.Value).TotalHours):F1} hrs remaining)" : $"{(faceDisabled ? "Face Unlock: DISABLED" : "Face Unlock: ENABLED")}  •  Windows Hello required";
         if(state.Text!=next) state.Text=next;
         bool idle = !locked && !suspended && scanner == null && !verifying;
-        verify.Enabled = idle; setPwd.Enabled = idle && Valid; toggleFaceId.Enabled = idle && Valid; enroll.Enabled = idle && Valid; test.Enabled = idle && Valid; clear.Enabled = idle && Valid; preview.Enabled = idle && Valid; camera.Enabled = idle && Valid; cpuOnly.Enabled = idle && Valid; pillEnabled.Enabled = idle && Valid; revoke.Enabled = !locked && !suspended && Valid;
+        verify.Enabled = idle; setPwd.Enabled = idle && Valid; toggleFaceId.Enabled = idle && Valid; enroll.Enabled = idle && Valid; test.Enabled = idle && Valid; clear.Enabled = idle && Valid; camera.Enabled = idle && Valid; cpuOnly.Enabled = idle && Valid; pillEnabled.Enabled = idle && Valid; revoke.Enabled = !locked && !suspended && Valid;
         trayVerify.Enabled=verify.Enabled; trayEnroll.Enabled=enroll.Enabled; trayTest.Enabled=test.Enabled; trayCancel.Enabled=scanner!=null && !locked && !suspended;
         if(!locked && !suspended && pillEnabled.Checked && scanner!=null) {
             pill.SetStatus(enrollmentActive ? "Face enrollment" : "Face diagnostic", enrollmentActive ? "Follow the pose guide\nHold still to capture" : "Looking for your face\nLocal recognition");
@@ -1021,5 +1018,6 @@ public static System.Threading.Tasks.Task<bool> MatchSystemFaceAsync() =>
         }
     }
 }
+
 
 
