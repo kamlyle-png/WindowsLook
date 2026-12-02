@@ -392,7 +392,11 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
                 }
             }
         };
-        verify.Click += async (_,_) => await VerifyAsync(); enroll.Click += async (_,_) => { Write("Launching SYSTEM lock-screen face enrollment..."); bool sysOk = await WindowsLookVaultClient.EnrollSystemFaceAsync(); Write(sysOk ? "SYSTEM lock-screen face profile saved." : "SYSTEM face enrollment cancelled or failed (ensure WindowsLook runs as Admin)."); RefreshState(); }; test.Click += async (_,_) => await ScanAsync(false);
+        verify.Click += async (_,_) => await VerifyAsync(); enroll.Click += async (_,_) => { Write("Launching SYSTEM lock-screen face enrollment..."); bool sysOk = await WindowsLookVaultClient.EnrollSystemFaceAsync(); Write(sysOk ? "SYSTEM lock-screen face profile saved." : "SYSTEM face enrollment cancelled or failed (ensure WindowsLook runs as Admin)."); RefreshState(); }; test.Click += async (_,_) => {
+    Write("Launching SYSTEM face diagnostic...");
+    bool matchOk = await WindowsLookVaultClient.MatchSystemFaceAsync();
+    Write(matchOk ? "Face diagnostic completed (match verified)." : "Face diagnostic ended without match or was cancelled.");
+};
         setPwd.Click += (_,_) => {
             if (WindowsLookVaultClient.ShowPasswordDialog(this, out var err)) {
                 // Verified via Windows Hello before setting password
@@ -412,7 +416,11 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         var open = new ToolStripMenuItem("Open WindowsLook"); open.Click += (_,_) => OpenSettings();
         trayVerify.Click += async (_,_) => { OpenSettings(); await VerifyAsync(); };
         trayEnroll.Click += async (_,_) => await ScanAsync(true);
-        trayTest.Click += async (_,_) => await ScanAsync(false);
+        traytest.Click += async (_,_) => {
+    Write("Launching SYSTEM face diagnostic...");
+    bool matchOk = await WindowsLookVaultClient.MatchSystemFaceAsync();
+    Write(matchOk ? "Face diagnostic completed (match verified)." : "Face diagnostic ended without match or was cancelled.");
+};
         trayCancel.Click += (_,_) => { generation++; StopScanner(); Write("Diagnostic cancelled."); RefreshState(); };
         var exit = new ToolStripMenuItem("Exit WindowsLook"); exit.Click += (_,_) => { exiting=true; Close(); };
         trayMenu.Items.AddRange(new ToolStripItem[]{open,new ToolStripSeparator(),trayVerify,trayEnroll,trayTest,trayCancel,new ToolStripSeparator(),exit});
@@ -445,7 +453,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         bool faceDisabled = File.Exists(@"C:\ProgramData\WindowsLook\disabled.flag"); string next = locked || suspended ? "Session unavailable" : Valid ? $"{(faceDisabled ? "Face Unlock: DISABLED" : "Face Unlock: ENABLED")}  •  Hello verified ({Math.Max(0,24-(DateTimeOffset.UtcNow-verifiedUtc!.Value).TotalHours):F1} hrs remaining)" : $"{(faceDisabled ? "Face Unlock: DISABLED" : "Face Unlock: ENABLED")}  •  Windows Hello required";
         if(state.Text!=next) state.Text=next;
         bool idle = !locked && !suspended && scanner == null && !verifying;
-        verify.Enabled = idle; setPwd.Enabled = idle && Valid; toggleFaceId.Enabled = idle && Valid; enroll.Enabled = idle && Valid; test.Enabled = idle && Valid && HasEnrolledProfile; clear.Enabled = idle && Valid; preview.Enabled = idle && Valid; camera.Enabled = idle && Valid; cpuOnly.Enabled = idle && Valid; pillEnabled.Enabled = idle && Valid; revoke.Enabled = !locked && !suspended && Valid;
+        verify.Enabled = idle; setPwd.Enabled = idle && Valid; toggleFaceId.Enabled = idle && Valid; enroll.Enabled = idle && Valid; test.Enabled = idle && Valid; clear.Enabled = idle && Valid; preview.Enabled = idle && Valid; camera.Enabled = idle && Valid; cpuOnly.Enabled = idle && Valid; pillEnabled.Enabled = idle && Valid; revoke.Enabled = !locked && !suspended && Valid;
         trayVerify.Enabled=verify.Enabled; trayEnroll.Enabled=enroll.Enabled; trayTest.Enabled=test.Enabled; trayCancel.Enabled=scanner!=null && !locked && !suspended;
         if(!locked && !suspended && pillEnabled.Checked && scanner!=null) {
             pill.SetStatus(enrollmentActive ? "Face enrollment" : "Face diagnostic", enrollmentActive ? "Follow the pose guide\nHold still to capture" : "Looking for your face\nLocal recognition");
@@ -796,7 +804,10 @@ static class WindowsLookVaultClient
     }
 
     public static System.Threading.Tasks.Task<bool> EnrollSystemFaceAsync() =>
-        System.Threading.Tasks.Task.Run(() => SendCommand("ENROLL_FACE", 185000).StartsWith("FACE_SAVED", StringComparison.Ordinal));
+    System.Threading.Tasks.Task.Run(() => SendCommand("ENROLL_FACE", 185000).StartsWith("FACE_SAVED", StringComparison.Ordinal));
+
+public static System.Threading.Tasks.Task<bool> MatchSystemFaceAsync() =>
+    System.Threading.Tasks.Task.Run(() => SendCommand("MATCH_FACE", 25000).StartsWith("MATCH_OK", StringComparison.Ordinal));
 
     public static bool ClearAll() =>
         SendCommand("CLEAR_ALL").StartsWith("CLEARED", StringComparison.Ordinal);
@@ -1010,3 +1021,4 @@ static class WindowsLookVaultClient
         }
     }
 }
+

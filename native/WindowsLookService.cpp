@@ -156,7 +156,7 @@ static bool RunWorkerInActiveWinlogonSession() {
     return (exitCode == 0);
 }
 
-static bool RunEnrollInActiveDesktopSession() {
+static bool RunWorkerInActiveDesktopSession(const wchar_t* arg) {
     DWORD sessionId = WTSGetActiveConsoleSessionId();
     if (sessionId == 0xFFFFFFFF) return false;
 
@@ -178,16 +178,16 @@ static bool RunEnrollInActiveDesktopSession() {
     si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
 
     PROCESS_INFORMATION pi{};
-    std::wstring cmdLine = L"\"C:\\Program Files\\WindowsLook\\windowslook_ml.exe\" enroll";
+    std::wstring cmdLine = (std::wstring(L"\"C:\\Program Files\\WindowsLook\\windowslook_ml.exe\" ") + arg);
 
     BOOL created = CreateProcessAsUserW(
         hSessionToken, WORKER_PATH, const_cast<LPWSTR>(cmdLine.c_str()), nullptr, nullptr, FALSE,
-        CREATE_UNICODE_ENVIRONMENT, nullptr, L"C:\\Program Files\\WindowsLook", &si, &pi
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr, L"C:\\Program Files\\WindowsLook", &si, &pi
     );
     CloseHandle(hSessionToken);
     if (!created) return false;
 
-    WaitForSingleObject(pi.hProcess, 180000);
+    WaitForSingleObject(pi.hProcess, wcscmp(arg, L"enroll") == 0 ? 180000 : 20000);
     DWORD exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hThread);
@@ -237,8 +237,13 @@ static DWORD WINAPI EnrollPipeThread(LPVOID) {
                     DWORD written = 0;
                     WriteFile(hPipe, reply, static_cast<DWORD>(wcslen(reply) * sizeof(wchar_t)), &written, nullptr);
                 } else if (payload == L"ENROLL_FACE") {
-                    bool ok = RunEnrollInActiveDesktopSession();
+                    bool ok = RunWorkerInActiveDesktopSession(L"enroll");
                     const wchar_t* reply = ok ? L"FACE_SAVED" : L"FACE_ERR";
+                    DWORD written = 0;
+                    WriteFile(hPipe, reply, static_cast<DWORD>(wcslen(reply) * sizeof(wchar_t)), &written, nullptr);
+                } else if (payload == L"MATCH_FACE") {
+                    bool ok = RunWorkerInActiveDesktopSession(L"match");
+                    const wchar_t* reply = ok ? L"MATCH_OK" : L"MATCH_ERR";
                     DWORD written = 0;
                     WriteFile(hPipe, reply, static_cast<DWORD>(wcslen(reply) * sizeof(wchar_t)), &written, nullptr);
                 } else if (payload.rfind(L"ENROLL|", 0) == 0) {
@@ -393,6 +398,7 @@ int wmain() {
     StartServiceCtrlDispatcherW(table.data());
     return 0;
 }
+
 
 
 
