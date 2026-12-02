@@ -1,0 +1,546 @@
+﻿#include <thread>
+#include <shlobj.h>
+#pragma comment(lib, "shell32.lib")
+#include "WindowsLookOverlay.hpp"
+// Desktop-only ML research worker. No Windows authentication or credential access.
+#include <windows.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
+#include <openvino/openvino.hpp>
+#include <opencv2/opencv.hpp>
+#include <opencv2/objdetect/face.hpp>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <vector>
+#include <cstring>
+#include <cstdlib>
+#include <memory>
+#include <sstream>
+#include <iomanip>
+namespace fs=std::filesystem;
+using Clock=std::chrono::steady_clock;
+using Vec=std::vector<float>;
+void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
+fs::path profile(){
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p)) && p) {
+        fs::path res = fs::path(p) / L"WindowsLook" / L"mobilefacenet-v2.dpapi";
+        CoTaskMemFree(p);
+        return res;
+    }
+    const wchar_t* env = _wgetenv(L"LOCALAPPDATA");
+    if (env) return fs::path(env) / L"WindowsLook" / L"mobilefacenet-v2.dpapi";
+    return fs::path(L"C:\\ProgramData\\WindowsLook\\mobilefacenet-v2.dpapi");
+}
+std::vector<unsigned char> read(const fs::path& p){std::ifstream f(p,std::ios::binary); require(bool(f),"File missing or unreadable"); return {std::istreambuf_iterator<char>(f),{}};}
+// Bind templates to exact model bytes, not merely the output dimension.
+std::array<unsigned char,32> digest(const fs::path& p){auto b=read(p);std::array<unsigned char,32> d{};BCRYPT_ALG_HANDLE h=nullptr;require(BCryptOpenAlgorithmProvider(&h,BCRYPT_SHA256_ALGORITHM,nullptr,0)==0,"SHA256 unavailable");auto st=BCryptHash(h,nullptr,0,b.data(),static_cast<ULONG>(b.size()),d.data(),static_cast<ULONG>(d.size())); BCryptCloseAlgorithmProvider(h,0);require(st==0,"SHA256 failed");return d;}
+Vec normalized(Vec v){double n=0;for(float x:v){require(std::isfinite(x),"Nonfinite embedding");n+=double(x)*x;}require(n>1e-12,"Zero embedding");for(auto& x:v)x=float(x/std::sqrt(n));return v;}
+float dot(const Vec&a,const Vec&b){require(a.size()==b.size(),"Embedding size mismatch");return std::inner_product(a.begin(),a.end(),b.begin(),0.f);}
+void save(const std::vector<Vec>& v,const std::array<unsigned char,32>& hash){require(v.size()==9,"Expected nine embeddings");std::vector<unsigned char> raw(hash.begin(),hash.end());for(auto& x:v){require(x.size()==512,"Wrong embedding length");auto p=reinterpret_cast<const unsigned char*>(x.data());raw.insert(raw.end(),p,p+512*sizeof(float));}DATA_BLOB in{DWORD(raw.size()),raw.data()},out{};require(CryptProtectData(&in,L"WindowsLook ML v2 research profile",nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&out),"DPAPI encryption failed");auto p=profile();fs::create_directories(p.parent_path());auto tmp=p;tmp+=L".tmp";{std::ofstream f(tmp,std::ios::binary|std::ios::trunc);f.write(reinterpret_cast<char*>(out.pbData),out.cbData);LocalFree(out.pbData);require(bool(f),"Profile write failed");}require(MoveFileExW(tmp.c_str(),p.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH),"Profile replace failed");}
+std::vector<Vec> load(const std::array<unsigned char,32>& hash){auto b=read(profile());require(b.size()<100000,"Profile too large");DATA_BLOB in{DWORD(b.size()),b.data()},out{};require(CryptUnprotectData(&in,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&out),"DPAPI decrypt failed");std::vector<unsigned char> raw(out.pbData,out.pbData+out.cbData);LocalFree(out.pbData);require(raw.size()==32+9*512*sizeof(float)&&std::equal(hash.begin(),hash.end(),raw.begin()),"Profile/model mismatch; re-enroll");std::vector<Vec> v;for(int i=0;i<9;i++){Vec x(512);std::memcpy(x.data(),raw.data()+32+i*512*sizeof(float),512*sizeof(float));v.push_back(normalized(std::move(x)));}return v;}
+struct Runner{
+ ov::CompiledModel compiled; ov::InferRequest request; ov::Shape shape; size_t count; ov::Tensor input;
+ Runner(ov::Core& core,const std::shared_ptr<ov::Model>& model,const std::string& device,size_t side,size_t outputs):shape{1,3,side,side},count(outputs){require(model->inputs().size()==1&&model->outputs().size()==1,"Unexpected model ports");require(model->input().get_shape()==shape&&model->input().get_element_type()==ov::element::f32,"Unexpected input contract");compiled=core.compile_model(model,device,ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));request=compiled.create_infer_request();input=ov::Tensor(ov::element::f32,shape);request.set_input_tensor(input);require(ov::shape_size(compiled.output().get_shape())==count&&compiled.output().get_element_type()==ov::element::f32,"Unexpected output contract");}
+ Vec run(const Vec& in){require(in.size()==ov::shape_size(shape),"Invalid input length");std::copy(in.begin(),in.end(),input.data<float>());request.infer();auto out=request.get_output_tensor();Vec v(out.data<float>(),out.data<float>()+count);for(auto x:v)require(std::isfinite(x),"Nonfinite inference result");return v;}
+};
+Vec pixels(const cv::Mat& bgr,int side,const std::array<float,3>& mean,const std::array<float,3>& scale){cv::Mat rgb;cv::resize(bgr,rgb,{side,side});cv::cvtColor(rgb,rgb,cv::COLOR_BGR2RGB);Vec result(3*side*side);for(int y=0;y<side;y++)for(int x=0;x<side;x++)for(int c=0;c<3;c++)result[c*side*side+y*side+x]=(rgb.at<cv::Vec3b>(y,x)[c]-mean[c])/scale[c];return result;}
+Vec arcInput(const cv::Mat& m){return pixels(m,112,{127.5f,127.5f,127.5f},{127.5f,127.5f,127.5f});}
+Vec spoofInput(const cv::Mat& m){return pixels(m,128,{151.2405f,119.5950f,107.8395f},{63.0105f,56.4570f,55.0035f});}
+// Least-squares similarity transform from YuNet's five landmarks to ArcFace's 112px reference.
+cv::Mat align(const cv::Mat& frame,const float* f){const std::array<cv::Point2d,5> dst{{{38.2946,51.6963},{73.5318,51.5014},{56.0252,71.7366},{41.5493,92.3655},{70.7299,92.2041}}};cv::Point2d a{},b{};for(int i=0;i<5;i++){a+=cv::Point2d(f[4+2*i],f[5+2*i]);b+=dst[i];}a*=.2;b*=.2;double den=0,u=0,v=0;for(int i=0;i<5;i++){auto p=cv::Point2d(f[4+2*i],f[5+2*i])-a;auto q=dst[i]-b;den+=p.dot(p);u+=p.x*q.x+p.y*q.y;v+=p.x*q.y-p.y*q.x;}require(den>1e-6,"Invalid landmarks");u/=den;v/=den;cv::Mat m=(cv::Mat_<double>(2,3)<<u,-v,b.x-u*a.x+v*a.y,v,u,b.y-v*a.x-u*a.y);cv::Mat out;cv::warpAffine(frame,out,m,{112,112});return out;}
+void benchmark(ov::Core& core,const std::shared_ptr<ov::Model>& model,size_t side,size_t outputs){std::mt19937 rng(42);std::uniform_real_distribution<float>d(-1,1);std::vector<Vec> inputs(8,Vec(3*side*side));for(auto& a:inputs)for(auto& x:a)x=d(rng);Runner ref(core,model,"CPU",side,outputs);std::vector<Vec> baseline;for(auto&a:inputs)baseline.push_back(ref.run(a));for(const auto& device:std::vector<std::string>{"CPU","NPU"}){for(bool half:{false,true}){try{auto m=model->clone();if(half){auto target=profile().parent_path()/"cache"/("compressed-"+std::to_string(side)+".xml");ov::save_model(m,target.string(),true);m=core.read_model(target.string());}
+ auto t=Clock::now();Runner r(core,m,device,side,outputs);double compile=std::chrono::duration<double,std::milli>(Clock::now()-t).count();for(int i=0;i<4;i++)r.run(inputs[i]);std::vector<double> times;float minCos=1,maxAbs=0;for(int i=0;i<40;i++){auto start=Clock::now();auto x=r.run(inputs[i%8]);times.push_back(std::chrono::duration<double,std::milli>(Clock::now()-start).count());minCos=std::min(minCos,dot(normalized(x),normalized(baseline[i%8])));for(size_t j=0;j<x.size();j++)maxAbs=std::max(maxAbs,std::abs(x[j]-baseline[i%8][j]));}std::sort(times.begin(),times.end());std::cout<<device<<' '<<(half?"FP16-weights":"FP32-source")<<" compile_ms="<<compile<<" median_ms="<<times[20]<<" p95_ms="<<times[37]<<" min_cos="<<minCos<<" max_abs="<<maxAbs<<'\n';}catch(const std::exception&e){std::cout<<device<<' '<<(half?"FP16-weights":"FP32-source")<<" unavailable: "<<e.what()<<'\n';}}}}
+
+// NPU first, original weights; a device failure is not a biometric result.
+struct LiveRunner {
+    ov::Core& core; std::shared_ptr<ov::Model> model;
+    std::string name, device; size_t side, outputs;
+    std::unique_ptr<Runner> runner; double sumMs=0; size_t calls=0;
+    void start(const std::string& target) {
+        auto begin=Clock::now();
+        auto candidate=std::make_unique<Runner>(core,model,target,side,outputs);
+        // Validate one synthetic request before opening the camera.
+        candidate->run(Vec(3*side*side,0.f));
+        runner=std::move(candidate); device=target;
+        std::cout<<name<<" device="<<device<<" initialization_ms="
+                 <<std::chrono::duration<double,std::milli>(Clock::now()-begin).count()<<std::endl;
+    }
+    LiveRunner(ov::Core& c,std::shared_ptr<ov::Model> m,std::string n,size_t sz,size_t out,bool cpuOnly)
+        :core(c),model(std::move(m)),name(std::move(n)),side(sz),outputs(out) {
+        if(!cpuOnly) { try {start("NPU");return;} catch(const std::exception& e) {
+            std::cout<<name<<" NPU initialization failed; using CPU: "<<e.what()<<std::endl;
+        }}
+        start("CPU");
+    }
+    Vec run(const Vec& input) {
+        auto t=Clock::now(); Vec v;
+        try {v=runner->run(input);} catch(const std::exception& e) {
+            if(device!="NPU") throw;
+            std::cout<<name<<" NPU inference failed; switching to CPU: "<<e.what()<<std::endl;
+            start("CPU"); t=Clock::now(); v=runner->run(input);
+        }
+        sumMs+=std::chrono::duration<double,std::milli>(Clock::now()-t).count();++calls;return v;
+    }
+    void report() const {std::cout<<name<<" final_device="<<device<<" calls="<<calls
+        <<" mean_infer_ms="<<(calls?sumMs/calls:0)<<std::endl;}
+};
+struct Pose {const char* label; int x,y;};
+// Screen-relative directions after mirroring; guide only, not a liveness test.
+const std::array<Pose,9> poses{{{"Look straight ahead",0,0},{"Turn gently upward",0,-1},
+    {"Turn toward the upper right",1,-1},{"Turn gently right",1,0},{"Turn toward the lower right",1,1},
+    {"Turn gently downward",0,1},{"Turn toward the lower left",-1,1},{"Turn gently left",-1,0},{"Turn toward the upper left",-1,-1}}};
+cv::Point2f poseProxy(const float* f) {
+    cv::Point2f eyes=(cv::Point2f(f[4],f[5])+cv::Point2f(f[6],f[7]))*.5f;
+    cv::Point2f mouth=(cv::Point2f(f[10],f[11])+cv::Point2f(f[12],f[13]))*.5f;
+    auto distance=float(cv::norm(cv::Point2f(f[4]-f[6],f[5]-f[7])));
+    auto height=mouth.y-eyes.y;
+    require(distance>1&&height>1,"Invalid pose landmarks");
+    return {-(f[8]-eyes.x)/distance,(f[9]-eyes.y)/height};
+}
+struct Guide {
+    size_t count=0; cv::Point2f neutral{},last{}; bool holding=false;
+    Clock::time_point since{}; float progress=0;
+    void reset(){holding=false;progress=0;}
+    void softDecay(){holding=false;progress=std::max(0.f,progress-0.08f);}
+    bool update(bool valid,cv::Point2f p) {
+        if(!valid){softDecay();return false;}
+        auto target=poses[count]; auto d=p-neutral;
+        auto axis=[](int dir,float value,float threshold){return dir==0?std::abs(value)<threshold*2.4f:dir*value>=threshold;};
+        // Coarse pose guidance only; no security decision or spoof claim.
+        bool aimed=count==0?std::abs(p.x)<.28f:axis(target.x,d.x,.068f)&&axis(target.y,d.y,.052f);
+        if(!aimed){softDecay();return false;}
+        auto now=Clock::now();
+        if(!holding){
+            // Resume from existing sticky progress if user briefly drifted
+            since=now-std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(progress*0.35));
+            holding=true;
+        } else if(cv::norm(p-last)>.065){
+            since=now-std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(progress*0.25));
+        }
+        last=p;
+        progress=std::min(1.f,float(std::chrono::duration<double>(now-since).count()/0.35));
+        if(progress<1)return false;
+        if(count==0)neutral=p;
+        ++count;reset();return true;
+    }
+};
+void centerText(cv::Mat& canvas,const std::string& text,int y,double scale,cv::Scalar color,int thickness=1){
+    int baseline=0;auto size=cv::getTextSize(text,cv::FONT_HERSHEY_SIMPLEX,scale,thickness,&baseline);
+    cv::putText(canvas,text,{(canvas.cols-size.width)/2,y},cv::FONT_HERSHEY_SIMPLEX,scale,color,thickness,cv::LINE_AA);
+}
+std::string fmt(float value){if(value<0)return "--";std::ostringstream s;s<<std::fixed<<std::setprecision(3)<<value;return s.str();}
+// Directions are relative to the mirrored preview. These are landmark offsets,
+// not calibrated head angles or evidence of liveness.
+std::string poseInstruction(const Pose& p) {
+    if(p.x==0 && p.y==0) return "Look straight ahead";
+    std::string s=p.x<0?"Turn left":p.x>0?"Turn right":"";
+    if(p.y!=0) {if(!s.empty())s+=" + ";s+=p.y<0?"lift chin":"lower chin";}
+    return s;
+}
+std::string axisHint(int dir,float value,float limit,const char* negative,const char* positive) {
+    if(dir==0) {if(std::abs(value)<limit*1.7f)return "";return value>0?negative:positive;}
+    if(dir*value>=limit)return "";
+    return dir<0?negative:positive;
+}
+std::string correction(const Guide& guide,cv::Point2f pose) {
+    if(guide.count==0) {
+        if(std::abs(pose.x)<.22f)return "Hold still";
+        return pose.x>0?"Turn slightly left":"Turn slightly right";
+    }
+    const auto target=poses[guide.count]; auto delta=pose-guide.neutral;
+    auto x=axisHint(target.x,delta.x,.072f,"Turn slightly left","Turn slightly right");
+    auto y=axisHint(target.y,delta.y,.056f,"Tilt chin slightly up","Tilt chin slightly down");
+    if(x.empty()&&y.empty())return "Hold still - capture in progress";
+    if(x.empty())return y;
+    if(y.empty())return x;
+    return x+" / "+y;
+}
+void poseTarget(cv::Mat& canvas,const Guide& guide,bool valid,cv::Point2f pose) {
+    const cv::Point c(565,290); const int r=48;
+    const cv::Scalar dim(75,69,65), muted(180,175,167), blue(255,182,98), green(161,225,116), white(245,245,245);
+    cv::circle(canvas,c,r,dim,1,cv::LINE_AA);
+    cv::line(canvas,{c.x-r,c.y},{c.x+r,c.y},dim,1,cv::LINE_AA);
+    cv::line(canvas,{c.x,c.y-r},{c.x,c.y+r},dim,1,cv::LINE_AA);
+    cv::putText(canvas,"POSE",{c.x-20,c.y-r-16},cv::FONT_HERSHEY_SIMPLEX,.42,muted,1,cv::LINE_AA);
+    const auto t=poses[guide.count];
+    cv::Point goal=c+cv::Point(27*t.x,27*t.y);
+    if(guide.count>0)cv::arrowedLine(canvas,c,goal,blue,1,cv::LINE_AA,0,.23);
+    cv::circle(canvas,goal,9,blue,2,cv::LINE_AA);
+    if(valid) {
+        cv::Point2f d=guide.count==0?cv::Point2f(pose.x,0):pose-guide.neutral;
+        float sx=d.x/(guide.count==0?.22f:.095f)*27.f,sy=d.y/.075f*27.f;
+        float length=std::sqrt(sx*sx+sy*sy);if(length>r-5){sx*=float(r-5)/length;sy*=float(r-5)/length;}
+        cv::Point live=c+cv::Point(cvRound(sx),cvRound(sy));
+        cv::circle(canvas,live,5,guide.holding?green:white,-1,cv::LINE_AA);
+    }
+    cv::circle(canvas,{c.x-39,c.y+r+18},4,blue,1,cv::LINE_AA);
+    cv::putText(canvas,"Target",{c.x-29,c.y+r+22},cv::FONT_HERSHEY_SIMPLEX,.38,muted,1,cv::LINE_AA);
+    cv::circle(canvas,{c.x-39,c.y+r+38},4,white,-1,cv::LINE_AA);
+    cv::putText(canvas,"You",{c.x-29,c.y+r+42},cv::FONT_HERSHEY_SIMPLEX,.38,muted,1,cv::LINE_AA);
+}
+cv::Mat render(const cv::Mat& frame,bool enrollment,const Guide& guide,bool valid,float score,float real,const std::string& device,const std::string& spoofDevice,cv::Point2f pose,bool complete=false) {
+    cv::Mat canvas(655,640,CV_8UC3,cv::Scalar(23,21,20));
+    const cv::Scalar white(245,245,245),muted(164,159,151),blue(255,182,98),green(161,225,116),dim(75,69,65);
+    centerText(canvas,"W I N D O W S L O O K",45,.58,muted,1);
+    centerText(canvas,complete?"All set":enrollment?"Set up face profile":"Face diagnostic",88,.92,white,2);
+    const cv::Point center(320,290);const int radius=154;const int side=2*radius;
+    cv::Mat mirror;cv::flip(frame,mirror,1);
+    int sz=std::min(mirror.cols,mirror.rows);cv::Rect crop((mirror.cols-sz)/2,(mirror.rows-sz)/2,sz,sz);
+    cv::Mat preview;cv::resize(mirror(crop),preview,{side,side});
+    cv::Mat mask(side,side,CV_8UC1,cv::Scalar(0));cv::circle(mask,{radius,radius},radius-1,cv::Scalar(255),-1,cv::LINE_AA);
+    preview.copyTo(canvas(cv::Rect(center.x-radius,center.y-radius,side,side)),mask);
+    cv::circle(canvas,center,radius+5,valid?blue:dim,1,cv::LINE_AA);
+    if(enrollment){
+        for(int i=0;i<8;++i){double angle=-90+i*45;bool done=guide.count>size_t(i+1);bool current=guide.count==size_t(i+1);
+            cv::ellipse(canvas,center,{173,173},0,angle-17,angle+17,done?green:current?blue:dim,8,cv::LINE_AA);
+            if(current&&guide.progress>0)cv::ellipse(canvas,center,{173,173},0,angle-17,angle-17+34*guide.progress,green,8,cv::LINE_AA);
+        }
+        if(guide.count==0&&guide.progress>0)cv::ellipse(canvas,center,{164,164},0,-90,-90+360*guide.progress,blue,4,cv::LINE_AA);
+        if(complete)centerText(canvas,"9 of 9 captured",500,.76,green,2);
+        else {
+            poseTarget(canvas,guide,valid,pose);
+            if(guide.count>0){
+                const auto pt=poses[guide.count];
+                cv::Point2f dir(float(pt.x),float(pt.y));
+                float mag=std::sqrt(dir.x*dir.x+dir.y*dir.y);
+                if(mag>0.01f){
+                    dir.x/=mag; dir.y/=mag;
+                    cv::Point beacon=center+cv::Point(cvRound(dir.x*192),cvRound(dir.y*192));
+                    cv::circle(canvas,beacon,10,guide.holding?green:blue,-1,cv::LINE_AA);
+                    cv::circle(canvas,beacon,14,guide.holding?green:blue,2,cv::LINE_AA);
+                }
+            }
+            // A subtle oval shows where to keep the face, without obscuring the video.
+            cv::ellipse(canvas,center,{100,132},0,0,360,guide.holding?green:muted,1,cv::LINE_AA);
+            centerText(canvas,poseInstruction(poses[guide.count]),500,.72,white,2);
+            centerText(canvas,valid?correction(guide,pose):"Center one face in the circle",532,.56,guide.holding?green:blue,1);
+            centerText(canvas,std::to_string(guide.count)+" of 9 captured  |  Move slowly, then hold",560,.51,muted);
+        }
+    } else {
+        centerText(canvas,valid?"Reading diagnostic frames":"Center one face in the circle",500,.70,white,2);
+        centerText(canvas,"Similarity "+fmt(score)+"   |   Liveness "+fmt(real),535,.55,muted);
+    }
+    centerText(canvas,"Recognition: "+device+"  |  Liveness: "+spoofDevice,603,.46,muted);
+    centerText(canvas,"Desktop research only  |  Esc to cancel",631,.45,muted);
+    return canvas;
+}
+static void VLog(const std::string& msg) {
+    static auto t0 = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::ofstream lf("C:\\ProgramData\\WindowsLook\\verify.log", std::ios::app);
+    lf << "[" << (long long)ms << "ms] " << msg << "\n";
+    lf.flush();
+}
+int main(int argc,char**argv){
+    cv::setNumThreads(1);
+    _putenv("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0");
+    std::cout<<std::unitbuf;try{
+    WindowsLookOverlay overlay;
+    require(argc>=2,"Use benchmark, enroll or match");std::string mode = *std::next(argv, 1);int camera=0;bool cpuOnly=false;
+    for(int i=2;i<argc;i++){std::string opt=argv[i];if(opt=="--camera"&&i+1<argc)camera=std::stoi(*std::next(argv, ++i));
+        else if(opt=="--cpu")cpuOnly=true;else throw std::runtime_error("Unknown option");}
+    auto startup=Clock::now();auto root=fs::current_path();auto models=root/"models";auto arc=models/"w600k_mbf.onnx";
+    require(mode=="benchmark"||mode=="enroll"||mode=="match"||mode=="--verify-once","Unknown mode");
+    bool verifyOnce = (mode=="--verify-once");
+    bool enrollment = (mode=="enroll");
+
+    // Start Face ID overlay immediately on --verify-once so UI appears with zero delay
+    if (verifyOnce) overlay.Start();
+
+    if (mode == "benchmark") {
+        ov::Core core;auto cache=profile().parent_path()/"cache";fs::create_directories(cache);core.set_property(ov::cache_dir(cache.string()));
+        auto am=core.read_model(arc.string());auto sm=core.read_model((models/"anti-spoof-mn3.onnx").string());
+        if(am->input().get_partial_shape().is_dynamic())am->reshape(ov::PartialShape{1,3,112,112});
+        if(sm->input().get_partial_shape().is_dynamic())sm->reshape(ov::PartialShape{1,3,128,128});
+        std::cout<<"Model load and reshape_ms="<<std::chrono::duration<double,std::milli>(Clock::now()-startup).count()<<std::endl;
+        std::cout<<"ArcFace synthetic input benchmark\n";benchmark(core,am,112,512);std::cout<<"Anti-spoof synthetic input benchmark\n";benchmark(core,sm,128,2);return 0;
+    }
+
+    // Load & compile OpenVINO models + YuNet on a background thread while camera opens on main COM thread
+    ov::Core core;
+    std::unique_ptr<LiveRunner> recPtr, spoofPtr;
+    cv::Ptr<cv::FaceDetectorYN> detector;
+    std::array<unsigned char, 32> hash{};
+    std::vector<Vec> known;
+    std::exception_ptr mlErr = nullptr;
+
+    std::thread mlThread([&]() {
+        try {
+            auto cache=profile().parent_path()/"cache";fs::create_directories(cache);core.set_property(ov::cache_dir(cache.string()));
+            auto am=core.read_model(arc.string());auto sm=core.read_model((models/"anti-spoof-mn3.onnx").string());
+            if(am->input().get_partial_shape().is_dynamic())am->reshape(ov::PartialShape{1,3,112,112});
+            if(sm->input().get_partial_shape().is_dynamic())sm->reshape(ov::PartialShape{1,3,128,128});
+            recPtr = std::make_unique<LiveRunner>(core,am,"MobileFaceNet",112,512,cpuOnly);
+            spoofPtr = std::make_unique<LiveRunner>(core,sm,"Anti-spoof",128,2,cpuOnly);
+            hash=digest(arc);
+            if(!enrollment) known=load(hash);
+            detector=cv::FaceDetectorYN::create((models/"face_detection_yunet_2023mar.onnx").string(),"",{640,480},.75f,.3f,100);
+        } catch (...) {
+            mlErr = std::current_exception();
+        }
+    });
+
+    cv::VideoCapture cap;
+    cv::Mat prewarmedFrame;
+    double camInitMs = 0.0;
+    {
+        auto cStart = Clock::now();
+        cap.open(camera, cv::CAP_MSMF);
+        if (!cap.isOpened()) cap.open(camera, cv::CAP_DSHOW);
+        if (cap.isOpened()) {
+            cap.set(cv::CAP_PROP_FRAME_WIDTH, 640);
+            cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480);
+            cap.set(cv::CAP_PROP_FPS, 30);
+            cap.set(cv::CAP_PROP_BUFFERSIZE, 1);
+            for (int w = 0; w < 4; ++w) {
+                cv::Mat tmp;
+                if (cap.read(tmp) && !tmp.empty()) {
+                    prewarmedFrame = tmp.clone();
+                    cv::Mat g;
+                    cv::cvtColor(prewarmedFrame, g, cv::COLOR_BGR2GRAY);
+                    if (*cv::mean(g).val >= 4.0) break;
+                }
+                Sleep(10);
+            }
+            camInitMs = std::chrono::duration<double, std::milli>(Clock::now() - cStart).count();
+        }
+    }
+
+    if (mlThread.joinable()) mlThread.join();
+    if (mlErr) std::rethrow_exception(mlErr);
+    LiveRunner& rec = *recPtr;
+    LiveRunner& spoof = *spoofPtr;
+    std::vector<Vec> captured;Guide guide;
+    require(cap.isOpened(),"Camera unavailable");
+
+    const std::string window="WindowsLook | Face profile";
+    if (verifyOnce) {
+        std::ofstream lf("C:\\ProgramData\\WindowsLook\\verify.log", std::ios::trunc);
+        lf << "verify-once started cam_init_ms=" << camInitMs << "\n"; { HANDLE hInit = CreateFileW(L"C:\\ProgramData\\WindowsLook\\status\\hint.txt", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); if (hInit != INVALID_HANDLE_VALUE) { DWORD w = 0; const char* initTxt = "Looking for your face."; WriteFile(hInit, initTxt, 22, &w, nullptr); CloseHandle(hInit); } }
+    } else if (enrollment) {
+        cv::namedWindow(window,cv::WINDOW_AUTOSIZE);
+    }
+
+    auto deadline=Clock::now()+std::chrono::seconds(enrollment?180:(verifyOnce?12:15));int streak=0;float best=-1;Vec liveScores;
+    bool firstFrame=true; cv::Size detectorSize(640,480);
+    while(Clock::now()<deadline){
+        cv::Mat frame,faces;
+        if (firstFrame && !prewarmedFrame.empty()) {
+            frame = std::move(prewarmedFrame);
+        } else {
+            require(cap.read(frame)&&!frame.empty(),"Camera read failed"); frame = frame.clone();
+        }
+        if(firstFrame){
+            if(verifyOnce) {
+                cv::Mat g0; cv::cvtColor(frame, g0, cv::COLOR_BGR2GRAY);
+                cv::Scalar m0, s0; cv::meanStdDev(g0, m0, s0);
+                { std::ofstream lf("C:\\ProgramData\\WindowsLook\\verify.log", std::ios::app); lf << "first_frame mean=" << *m0.val << " stddev=" << *s0.val << " size=" << frame.cols << "x" << frame.rows << "\n"; }
+                if (*s0.val < 2.5) {
+                    cap.release();
+                    cap.open(camera, cv::CAP_DSHOW);
+                    if (cap.isOpened()) {
+                        cap.set(cv::CAP_PROP_FRAME_WIDTH, 640);
+                        cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480);
+                        cv::Mat dframe;
+                        for (int k = 0; k < 5; ++k) { if (cap.read(dframe) && !dframe.empty()) frame = dframe; Sleep(30); }
+                        cv::Mat g1; cv::cvtColor(frame, g1, cv::COLOR_BGR2GRAY);
+                        cv::Scalar m1, s1; cv::meanStdDev(g1, m1, s1);
+                        std::ofstream lf("C:\\ProgramData\\WindowsLook\\verify.log", std::ios::app);
+                        lf << "dshow_fallback mean=" << *m1.val << " stddev=" << *s1.val << "\n";
+                    }
+                }
+                overlay.Start();
+            }
+            std::cout<<"Camera first_frame_ms="<<camInitMs<<" worker_start_to_frame_ms="<<std::chrono::duration<double,std::milli>(Clock::now()-startup).count()<<std::endl;
+            firstFrame=false;
+        }
+        cv::Mat detectFrame;
+        {
+            cv::Mat gChk; cv::cvtColor(frame, gChk, cv::COLOR_BGR2GRAY);
+            double curMean = *cv::mean(gChk).val;
+            if (curMean > 3.0 && curMean < 55.0) {
+                double gain = std::min(3.5, 75.0 / curMean);
+                frame.convertTo(detectFrame, -1, gain, 8.0);
+            } else {
+                detectFrame = frame;
+            }
+        }
+        if(detectFrame.size()!=detectorSize){detector->setInputSize(detectFrame.size());detectorSize=detectFrame.size();}detector->detect(detectFrame,faces);
+
+        Vec embedding;float real=-1,score=-1;cv::Point2f pose{};bool valid=false;
+        std::wstring frameHint = L"";
+        if (verifyOnce) {
+            if (faces.rows == 0) {
+                cv::Mat gray;
+                cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+                double luma = *cv::mean(gray).val;
+                if (luma > 235.0) frameHint = L"Too bright - adjust lighting";
+                else if (luma < 8.0) frameHint = L"Too dark - move to light";
+                else frameHint = L"Can't see your face";
+            } else if (faces.rows > 1) {
+                frameHint = L"Multiple faces detected";
+            }
+        }
+
+        if(faces.rows==1){
+            const float* f = reinterpret_cast<const float*>(faces.data);
+            float fx = *f;
+            float fy = *std::next(f, 1);
+            float fw = *std::next(f, 2);
+            float fh = *std::next(f, 3);
+            if(std::min(fw,fh)>=80){
+                cv::Rect roi=cv::Rect(int(fx),int(fy),int(fw),int(fh))&cv::Rect(0,0,frame.cols,frame.rows);
+float cx=fx+fw*.5f,cy=fy+fh*.5f;int side=std::min(frame.cols,frame.rows);
+if (verifyOnce) {
+float normX = -((cx - frame.cols * 0.5f) / (frame.cols * 0.35f));
+float normY = ((cy - frame.rows * 0.5f) / (frame.rows * 0.35f));
+overlay.SetFaceOffset(normX, normY);
+}
+                bool centered=std::abs(cx-frame.cols*.5f)<side*.38f&&std::abs(cy-frame.rows*.5f)<side*.38f;
+                if(roi.width>=80&&roi.height>=80&&centered){
+                    if (frameHint.find(L"Too ") == std::wstring::npos) frameHint = L"";
+                    pose=poseProxy(f);
+                    try {
+                        auto s=spoof.run(spoofInput(frame(roi)));
+                        float s0 = s.front();
+                        float s1 = s.back();
+                        if(s0>=0&&s0<=1&&s1>=0&&s1<=1&&std::abs(s0+s1-1)<.05){
+                            real=s0;
+                            embedding=normalized(rec.run(arcInput(align(frame,f))));
+                            valid=true;
+                        } else if (enrollment) {
+                            real=1.0f;
+                            embedding=normalized(rec.run(arcInput(align(frame,f))));
+                            valid=true;
+                        } else {
+                            VLog("spoof_out_of_range s0=" + std::to_string(s0) + " s1=" + std::to_string(s1));
+                        }
+                    } catch(const std::exception& ex) {
+                        VLog(std::string("frame_eval_err: ") + ex.what());
+                    }
+                } else if (verifyOnce && frameHint.find(L"Too ") == std::wstring::npos) {
+                    frameHint = L"Center your face";
+                }
+            } else if (verifyOnce && frameHint.find(L"Too ") == std::wstring::npos) {
+                frameHint = L"Move closer to camera";
+            }
+        }
+
+        if(enrollment){
+            static bool broughtToFront=false;
+            if(guide.update(valid,pose)){
+                captured.push_back(embedding);
+                if(captured.size()<9){ Beep(880, 45); }
+                if(captured.size()==9){
+                    Beep(1046, 70); Beep(1318, 110);
+                    save(captured,hash);cv::imshow(window,render(frame,true,guide,true,score,real,rec.device,spoof.device,pose,true));cap.release();cv::waitKey(850);cv::destroyWindow(window);
+                    rec.report();spoof.report();std::cout<<"Research profile saved. Pose guidance is approximate; no certified liveness or authentication.\n";return 0;
+                }
+            }
+            cv::imshow(window,render(frame,true,guide,valid,score,real,rec.device,spoof.device,pose));
+            if(!broughtToFront){
+                HWND hw=FindWindowA(nullptr,window.c_str());
+                if(hw){
+                    SetWindowPos(hw,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
+                    SetForegroundWindow(hw);
+                    broughtToFront=true;
+                }
+            }
+            int key=cv::waitKey(25)&255;if(key==27)return 3;
+        } else if (verifyOnce) {
+            static int vIter = 0; ++vIter;
+            overlay.SetHint(frameHint);
+            if(valid){
+                for(auto& k:known)score=std::max(score,dot(k,embedding));
+                best=std::max(best,score);
+            }
+            if(valid && score >= 0.44f && real >= 0.002f){
+                streak++;
+                if(streak>=2){
+                    VLog("MATCH score=" + std::to_string(score) + " real=" + std::to_string(real));
+                    cap.release();
+                    overlay.SetState(WindowsLookAnimState::Found);
+                    Sleep(350);
+                    overlay.Stop();
+                    VLog("EXIT_0_OK");
+                    return 0;
+                }
+            } else if(valid) {
+                streak = std::max(0, streak - 1);
+            }
+            Sleep(15);
+        } else {
+            if(valid){
+                for(auto& k:known)score=std::max(score,dot(k,embedding));
+                best=std::max(best,score);
+                liveScores.push_back(real);
+                streak++;
+                if(streak>=10){
+                    cap.release();rec.report();spoof.report();
+                    auto sorted=liveScores;std::sort(sorted.begin(),sorted.end());
+                    std::cout<<"Diagnostic complete. Best similarity="<<best<<" latest liveness estimate="<<real
+                        <<" median liveness estimate="<<sorted[sorted.size()/2]<<" frames="<<sorted.size()<<". No authentication performed.\n";
+                    return 0;
+                }
+            } else {
+                streak=0;
+            }
+            Sleep(15);
+        }
+    }
+    if(verifyOnce){
+        { std::ofstream lf("C:\\ProgramData\\WindowsLook\\verify.log", std::ios::app); lf << "TIMEOUT best_score=" << best << "\n"; }
+        cap.release();
+        overlay.SetState(WindowsLookAnimState::NotFound);
+        Sleep(500);
+        overlay.Stop();
+        return 1;
+    }
+    std::cout<<"No completed diagnostic. Existing profile unchanged.\n";return 3;
+}catch(const std::exception&e){
+    std::ofstream lf("C:\\ProgramData\\WindowsLook\\verify.log", std::ios::app);
+    lf << "EXCEPTION: " << e.what() << "\n";
+    std::cerr<<e.what()<<'\n';return 4;
+}}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

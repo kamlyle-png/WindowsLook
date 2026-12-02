@@ -1,0 +1,5 @@
+﻿#pragma once
+#include <guiddef.h>
+
+// 3b254778-520e-464e-8d9b-950e25c95767
+DEFINE_GUID(CLSID_WindowsLookCredentialProvider, 0x3B254778, 0x520E, 0x464E, 0x8D, 0x9B, 0x95, 0x0E, 0x25, 0xC9, 0x57, 0x67);

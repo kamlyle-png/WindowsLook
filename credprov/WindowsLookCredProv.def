@@ -1,0 +1,4 @@
+﻿LIBRARY WindowsLookCredProv
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE
