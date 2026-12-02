@@ -108,27 +108,39 @@ cv::Point2f poseProxy(const float* f) {
     return {-(f[8]-eyes.x)/distance,(f[9]-eyes.y)/height};
 }
 struct Guide {
-    size_t count=0; cv::Point2f neutral{},last{}; bool holding=false;
+    size_t count=0; cv::Point2f neutral{},smooth{},last{}; bool hasSmooth=false,holding=false,tooFar=false;
+    std::string farHint="";
     Clock::time_point since{}; float progress=0;
-    void reset(){holding=false;progress=0;}
-    void softDecay(){holding=false;progress=std::max(0.f,progress-0.08f);}
-    bool update(bool valid,cv::Point2f p) {
-        if(!valid){softDecay();return false;}
+    void reset(){holding=false;tooFar=false;farHint="";progress=0;}
+    void softDecay(){holding=false;progress=std::max(0.f,progress-0.025f);}
+    bool update(bool valid,cv::Point2f rawP) {
+        if(!valid){hasSmooth=false;tooFar=false;softDecay();return false;}
+        // Exponential moving average (EMA) smoothing like Glance for jitter-free ring tracking
+        if(!hasSmooth){smooth=rawP;hasSmooth=true;}
+        else{smooth=smooth*0.65f+rawP*0.35f;}
+        cv::Point2f p=smooth;
+
         auto target=poses[count]; auto d=p-neutral;
-        auto axis=[](int dir,float value,float threshold){return dir==0?std::abs(value)<threshold*2.4f:dir*value>=threshold;};
-        // Coarse pose guidance only; no security decision or spoof claim.
-        bool aimed=count==0?std::abs(p.x)<.28f:axis(target.x,d.x,.068f)&&axis(target.y,d.y,.052f);
+        tooFar=false; farHint="";
+        if(count>0){
+            if(target.x!=0 && target.x*d.x > 0.22f){tooFar=true;farHint=target.x>0?"Too far right — ease back slightly":"Too far left — ease back slightly";}
+            else if(target.y!=0 && target.y*d.y > 0.17f){tooFar=true;farHint=target.y>0?"Chin too low — lift slightly":"Chin too high — lower slightly";}
+        }
+        if(tooFar){softDecay();return false;}
+
+        auto axis=[](int dir,float value,float threshold){return dir==0?std::abs(value)<threshold*2.2f:dir*value>=threshold;};
+        bool aimed=count==0?(std::abs(p.x)<.24f && std::abs(p.y-0.55f)<.35f):(axis(target.x,d.x,.065f)&&axis(target.y,d.y,.050f));
         if(!aimed){softDecay();return false;}
+
         auto now=Clock::now();
         if(!holding){
-            // Resume from existing sticky progress if user briefly drifted
-            since=now-std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(progress*0.35));
+            since=now-std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(progress*0.42));
             holding=true;
-        } else if(cv::norm(p-last)>.065){
-            since=now-std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(progress*0.25));
+        } else if(cv::norm(p-last)>.075){
+            since=now-std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(progress*0.32));
         }
         last=p;
-        progress=std::min(1.f,float(std::chrono::duration<double>(now-since).count()/0.35));
+        progress=std::min(1.f,float(std::chrono::duration<double>(now-since).count()/0.42));
         if(progress<1)return false;
         if(count==0)neutral=p;
         ++count;reset();return true;
@@ -167,73 +179,85 @@ std::string correction(const Guide& guide,cv::Point2f pose) {
 }
 void drawFaceIdRing(cv::Mat& canvas, cv::Point center, const Guide& guide, bool valid, cv::Point2f pose, bool complete) {
     constexpr int kTotalTicks = 60;
-    const int innerR = 168;
-    const int outerR = 190;
-    const cv::Scalar tickDim(68, 66, 64);
-    const cv::Scalar tickActive(89, 199, 52);   // Apple Face ID Green (BGR)
-    const cv::Scalar tickLeading(140, 235, 105);
+    const int innerR = 166;
+    const int outerR = 188;
+    const cv::Scalar tickDim(62, 62, 68);
+    const cv::Scalar tickTarget(255, 190, 95);   // Instructed sector highlight (BGR)
+    const cv::Scalar tickActive(89, 199, 52);    // Apple Face ID Green (BGR)
+    const cv::Scalar tickLeading(145, 240, 110);
+    const cv::Scalar tickWarn(70, 165, 255);     // Amber warning if turned too far
 
-    // Compute continuous progress across the 8 radial poses (guide.count 1..8)
-    float radialProgress = 0.0f;
+    const double ticksPerSector = double(kTotalTicks) / 8.0; // 7.5 ticks per outer direction
+
+    // Green ring starts at 12 o'clock (tick 0) and ONLY advances while following the instructed direction
+    double completedTicks = 0.0;
     if (complete) {
-        radialProgress = 1.0f;
+        completedTicks = double(kTotalTicks);
     } else if (guide.count >= 1) {
-        radialProgress = (float(guide.count - 1) + guide.progress) / 8.0f;
+        completedTicks = (double(guide.count - 1) + double(guide.progress)) * ticksPerSector;
     }
 
-    // Track live head angle for interactive tick elongation
-    float liveAngle = -999.0f;
-    if (valid && guide.count >= 1) {
-        cv::Point2f d = pose - guide.neutral;
-        if (std::hypot(d.x, d.y) > 0.025f) {
-            liveAngle = std::atan2(d.y, d.x); // radians [-PI, PI]
-        }
-    }
-
-    int filledTicks = complete ? kTotalTicks : std::clamp(int(std::round(radialProgress * kTotalTicks)), 0, kTotalTicks);
+    int targetStart = (guide.count >= 1 && !complete) ? int(std::floor((guide.count - 1) * ticksPerSector)) : -1;
+    int targetEnd   = (guide.count >= 1 && !complete) ? int(std::ceil(guide.count * ticksPerSector)) : -1;
 
     for (int i = 0; i < kTotalTicks; ++i) {
-        // Start at top (-PI/2) and sweep clockwise
         double theta = -CV_PI * 0.5 + (2.0 * CV_PI * i) / kTotalTicks;
         double cosT = std::cos(theta);
         double sinT = std::sin(theta);
 
-        bool isFilled = (i < filledTicks);
-        bool isHeadAligned = false;
-        if (liveAngle > -100.0f) {
-            double diff = std::atan2(std::sin(theta - liveAngle), std::cos(theta - liveAngle));
-            isHeadAligned = std::abs(diff) < 0.22;
-        }
+        bool isFilled = (double(i) + 0.35 <= completedTicks);
+        bool isLeading = (!complete && guide.count >= 1 && guide.holding && std::abs(double(i) - completedTicks) < 1.2);
+        bool isTargetSector = (!isFilled && i >= targetStart && i < targetEnd);
 
         int rStart = innerR;
-        int rEnd = outerR + ((isFilled || isHeadAligned) ? 5 : 0);
+        int rEnd = outerR + (isLeading ? 7 : (isFilled ? 4 : (isTargetSector ? 2 : 0)));
         cv::Point p1(center.x + cvRound(cosT * rStart), center.y + cvRound(sinT * rStart));
         cv::Point p2(center.x + cvRound(cosT * rEnd),   center.y + cvRound(sinT * rEnd));
 
-        cv::Scalar col = isFilled ? tickActive : (isHeadAligned ? tickLeading : tickDim);
-        int thickness = (isFilled || isHeadAligned) ? 3 : 2;
+        cv::Scalar col = isLeading ? tickLeading
+            : (isFilled ? tickActive
+            : (isTargetSector ? (guide.tooFar ? tickWarn : tickTarget) : tickDim));
+        int thickness = (isFilled || isLeading) ? 3 : 2;
         cv::line(canvas, p1, p2, col, thickness, cv::LINE_AA);
     }
 
-    // During initial center lock (guide.count == 0), draw subtle framing brackets inside the circle
+    // Live Glance-style head-angle indicator dot on the outer track during outer poses
+    if (!complete && guide.count >= 1 && valid && guide.hasSmooth) {
+        cv::Point2f d = guide.smooth - guide.neutral;
+        if (std::hypot(d.x, d.y) > 0.018f) {
+            double headTheta = std::atan2(d.y, d.x);
+            cv::Point dotPos(center.x + cvRound(std::cos(headTheta) * (outerR + 13)),
+                             center.y + cvRound(std::sin(headTheta) * (outerR + 13)));
+            cv::Scalar dotCol = guide.holding ? tickActive : (guide.tooFar ? tickWarn : tickTarget);
+            cv::circle(canvas, dotPos, 5, dotCol, -1, cv::LINE_AA);
+        }
+    }
+
+    // Initial center calibration brackets (guide.count == 0)
     if (!complete && guide.count == 0) {
-        const cv::Scalar frameCol = guide.holding ? tickActive : (valid ? cv::Scalar(235, 235, 235) : cv::Scalar(110, 110, 115));
-        int bR = 112;
-        int span = 26;
+        const cv::Scalar frameCol = guide.holding ? tickActive : (valid ? cv::Scalar(225, 225, 230) : cv::Scalar(95, 95, 102));
+        int bR = 116;
+        int span = 28;
         for (int q = 0; q < 4; ++q) {
-            double startDeg = 32.0 + q * 90.0;
+            double startDeg = 31.0 + q * 90.0;
             cv::ellipse(canvas, center, {bR, bR}, 0, startDeg, startDeg + span, frameCol, 3, cv::LINE_AA);
+        }
+        if (guide.holding && guide.progress > 0.01f) {
+            cv::ellipse(canvas, center, {innerR + 6, innerR + 6}, 0, -90.0, -90.0 + 360.0 * guide.progress, tickActive, 3, cv::LINE_AA);
         }
     }
 }
 
 cv::Mat render(const cv::Mat& frame,bool enrollment,const Guide& guide,bool valid,float score,float real,const std::string& device,const std::string& spoofDevice,cv::Point2f pose,bool complete=false) {
-    cv::Mat canvas(655,640,CV_8UC3,cv::Scalar(18,18,20));
-    const cv::Scalar white(248,248,250),muted(152,152,158),blue(255,182,98),green(89,199,52),dim(68,66,64);
-    centerText(canvas,"W I N D O W S L O O K",44,.54,muted,1);
-    centerText(canvas,complete?"Face ID is now set up.":enrollment?"Set Up Face ID":"Face diagnostic",88,.94,white,2);
+    cv::Mat canvas(685,640,CV_8UC3,cv::Scalar(18,18,20));
+    const cv::Scalar white(248,248,250),muted(152,152,158),blue(255,190,95),green(89,199,52),warn(70,165,255),dim(62,62,68);
 
-    const cv::Point center(320,285);const int radius=154;const int side=2*radius;
+    // Header
+    centerText(canvas,"W I N D O W S L O O K",38,.52,muted,1);
+    centerText(canvas,complete?"Face ID is now set up.":enrollment?"Set Up Face ID":"Face diagnostic",80,.92,white,2);
+
+    // Circular webcam preview
+    const cv::Point center(320,295);const int radius=152;const int side=2*radius;
     cv::Mat mirror;cv::flip(frame,mirror,1);
     int sz=std::min(mirror.cols,mirror.rows);cv::Rect crop((mirror.cols-sz)/2,(mirror.rows-sz)/2,sz,sz);
     cv::Mat preview;cv::resize(mirror(crop),preview,{side,side});
@@ -244,22 +268,27 @@ cv::Mat render(const cv::Mat& frame,bool enrollment,const Guide& guide,bool vali
     if(enrollment){
         drawFaceIdRing(canvas, center, guide, valid, pose, complete);
         if(complete) {
-            centerText(canvas,"First Face ID scan complete",515,.74,green,2);
-            centerText(canvas,"Saving encrypted biometric profile...",548,.52,muted,1);
+            centerText(canvas,"First Face ID scan complete",538,.74,green,2);
+            centerText(canvas,"Saving encrypted biometric profile...",572,.52,muted,1);
         } else if (guide.count == 0) {
-            centerText(canvas,"Position your face within the frame",512,.70,white,2);
-            centerText(canvas,valid?"Hold still to calibrate center":"Center your face in the circle",545,.54,guide.holding?green:muted,1);
+            centerText(canvas,"Position your face within the frame",536,.70,white,2);
+            centerText(canvas,valid?(guide.holding?"Hold still to calibrate center":"Center your face inside the brackets"):"Move into the camera view",570,.54,guide.holding?green:muted,1);
         } else {
-            centerText(canvas,"Move your head slowly to complete the circle.",512,.68,white,2);
-            std::string subHint = valid ? correction(guide,pose) : "Keep your face inside the circle";
-            centerText(canvas,subHint,545,.54,guide.holding?green:muted,1);
+            centerText(canvas,poseInstruction(poses[guide.count]),536,.74,white,2);
+            std::string subHint = !valid ? "Keep your face inside the circle"
+                : (guide.tooFar ? guide.farHint
+                : (guide.holding ? "Hold steady — capturing angle..." : correction(guide,guide.hasSmooth?guide.smooth:pose)));
+            cv::Scalar hintCol = guide.holding ? green : (guide.tooFar ? warn : blue);
+            centerText(canvas,subHint,570,.54,hintCol,1);
         }
     } else {
-        centerText(canvas,valid?"Reading diagnostic frames":"Center one face in the circle",500,.70,white,2);
-        centerText(canvas,"Similarity "+fmt(score)+"   |   Liveness "+fmt(real),535,.55,muted);
+        centerText(canvas,valid?"Reading diagnostic frames":"Center one face in the circle",536,.70,white,2);
+        centerText(canvas,"Similarity "+fmt(score)+"   |   Liveness "+fmt(real),570,.55,muted);
     }
-    centerText(canvas,"Recognition: "+device+"  |  Liveness: "+spoofDevice,605,.45,muted);
-    centerText(canvas,"Desktop research only  |  Esc to cancel",632,.44,muted);
+
+    // Footer
+    centerText(canvas,"Recognition: "+device+"  |  Liveness: "+spoofDevice,634,.45,muted);
+    centerText(canvas,"Desktop research only  |  Esc to cancel",660,.44,muted);
     return canvas;
 }
 static void VLog(const std::string& msg) {
@@ -540,6 +569,8 @@ overlay.SetFaceOffset(normX, normY);
     lf << "EXCEPTION: " << e.what() << "\n";
     std::cerr<<e.what()<<'\n';return 4;
 }}
+
+
 
 
 
