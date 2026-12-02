@@ -177,25 +177,40 @@ std::string correction(const Guide& guide,cv::Point2f pose) {
     if(y.empty())return x;
     return x+" / "+y;
 }
+void drawCheckmarkBadge(cv::Mat& canvas, cv::Point center, int radius) {
+    cv::circle(canvas, center, radius, cv::Scalar(89, 199, 52), -1, cv::LINE_AA);
+    std::vector<cv::Point> pts = {
+        {center.x - int(radius * 0.42), center.y + int(radius * 0.04)},
+        {center.x - int(radius * 0.12), center.y + int(radius * 0.34)},
+        {center.x + int(radius * 0.46), center.y - int(radius * 0.30)}
+    };
+    cv::polylines(canvas, pts, false, cv::Scalar(255, 255, 255), 5, cv::LINE_AA);
+}
+
 void drawFaceIdRing(cv::Mat& canvas, cv::Point center, const Guide& guide, bool valid, cv::Point2f pose, bool complete) {
     constexpr int kTotalTicks = 60;
     const int innerR = 166;
-    const int outerR = 188;
-    const cv::Scalar tickDim(62, 62, 68);
-    const cv::Scalar tickTarget(255, 190, 95);   // Instructed sector highlight (BGR)
+    const int outerR = 190;
+    const cv::Scalar tickDim(56, 56, 62);
+    const cv::Scalar tickTarget(255, 196, 110);  // Subtle Apple blue-white target arc (BGR)
     const cv::Scalar tickActive(89, 199, 52);    // Apple Face ID Green (BGR)
-    const cv::Scalar tickLeading(145, 240, 110);
-    const cv::Scalar tickWarn(70, 165, 255);     // Amber warning if turned too far
+    const cv::Scalar tickLeading(155, 245, 120);
+    const cv::Scalar tickWarn(70, 165, 255);
 
-    const double ticksPerSector = double(kTotalTicks) / 8.0; // 7.5 ticks per outer direction
+    const double ticksPerSector = double(kTotalTicks) / 8.0;
 
-    // Green ring starts at 12 o'clock (tick 0) and ONLY advances while following the instructed direction
-    double completedTicks = 0.0;
+    // Smoothly interpolate tick progress frame-to-frame for fluid Apple-like motion
+    static double smoothTicks = 0.0;
+    if (!complete && guide.count == 0 && guide.progress < 0.05f) smoothTicks = 0.0;
+
+    double targetTicks = 0.0;
     if (complete) {
-        completedTicks = double(kTotalTicks);
+        targetTicks = double(kTotalTicks);
     } else if (guide.count >= 1) {
-        completedTicks = (double(guide.count - 1) + double(guide.progress)) * ticksPerSector;
+        targetTicks = (double(guide.count - 1) + double(guide.progress)) * ticksPerSector;
     }
+    smoothTicks += (targetTicks - smoothTicks) * 0.32;
+    if (complete) smoothTicks = double(kTotalTicks);
 
     int targetStart = (guide.count >= 1 && !complete) ? int(std::floor((guide.count - 1) * ticksPerSector)) : -1;
     int targetEnd   = (guide.count >= 1 && !complete) ? int(std::ceil(guide.count * ticksPerSector)) : -1;
@@ -205,12 +220,16 @@ void drawFaceIdRing(cv::Mat& canvas, cv::Point center, const Guide& guide, bool 
         double cosT = std::cos(theta);
         double sinT = std::sin(theta);
 
-        bool isFilled = (double(i) + 0.35 <= completedTicks);
-        bool isLeading = (!complete && guide.count >= 1 && guide.holding && std::abs(double(i) - completedTicks) < 1.2);
+        bool isFilled = (double(i) + 0.35 <= smoothTicks);
+        bool isLeading = (!complete && guide.count >= 1 && guide.holding && std::abs(double(i) - smoothTicks) < 1.3);
         bool isTargetSector = (!isFilled && i >= targetStart && i < targetEnd);
 
+        // Smooth wave bulge near the active leading edge
+        double distToLead = std::abs(double(i) - smoothTicks);
+        int waveBoost = (!complete && guide.holding && distToLead < 3.0) ? int(std::round((3.0 - distToLead) * 2.5)) : 0;
+
         int rStart = innerR;
-        int rEnd = outerR + (isLeading ? 7 : (isFilled ? 4 : (isTargetSector ? 2 : 0)));
+        int rEnd = outerR + waveBoost + (isFilled ? 4 : (isTargetSector ? 2 : 0));
         cv::Point p1(center.x + cvRound(cosT * rStart), center.y + cvRound(sinT * rStart));
         cv::Point p2(center.x + cvRound(cosT * rEnd),   center.y + cvRound(sinT * rEnd));
 
@@ -221,55 +240,59 @@ void drawFaceIdRing(cv::Mat& canvas, cv::Point center, const Guide& guide, bool 
         cv::line(canvas, p1, p2, col, thickness, cv::LINE_AA);
     }
 
-    // Live Glance-style head-angle indicator dot on the outer track during outer poses
+    // Subtle Apple-style orbital head-tracking pill on the outer ring
     if (!complete && guide.count >= 1 && valid && guide.hasSmooth) {
         cv::Point2f d = guide.smooth - guide.neutral;
         if (std::hypot(d.x, d.y) > 0.018f) {
             double headTheta = std::atan2(d.y, d.x);
-            cv::Point dotPos(center.x + cvRound(std::cos(headTheta) * (outerR + 13)),
-                             center.y + cvRound(std::sin(headTheta) * (outerR + 13)));
+            cv::Point dotPos(center.x + cvRound(std::cos(headTheta) * (outerR + 15)),
+                             center.y + cvRound(std::sin(headTheta) * (outerR + 15)));
             cv::Scalar dotCol = guide.holding ? tickActive : (guide.tooFar ? tickWarn : tickTarget);
-            cv::circle(canvas, dotPos, 5, dotCol, -1, cv::LINE_AA);
+            cv::circle(canvas, dotPos, 6, cv::Scalar(18, 18, 20), -1, cv::LINE_AA);
+            cv::circle(canvas, dotPos, 4, dotCol, -1, cv::LINE_AA);
         }
     }
 
-    // Initial center calibration brackets (guide.count == 0)
+    // Initial center framing brackets with smooth green sweep
     if (!complete && guide.count == 0) {
-        const cv::Scalar frameCol = guide.holding ? tickActive : (valid ? cv::Scalar(225, 225, 230) : cv::Scalar(95, 95, 102));
-        int bR = 116;
-        int span = 28;
+        const cv::Scalar frameCol = guide.holding ? tickActive : (valid ? cv::Scalar(235, 235, 240) : cv::Scalar(90, 90, 98));
+        int bR = 114;
+        int span = 26;
         for (int q = 0; q < 4; ++q) {
-            double startDeg = 31.0 + q * 90.0;
+            double startDeg = 32.0 + q * 90.0;
             cv::ellipse(canvas, center, {bR, bR}, 0, startDeg, startDeg + span, frameCol, 3, cv::LINE_AA);
         }
         if (guide.holding && guide.progress > 0.01f) {
-            cv::ellipse(canvas, center, {innerR + 6, innerR + 6}, 0, -90.0, -90.0 + 360.0 * guide.progress, tickActive, 3, cv::LINE_AA);
+            cv::ellipse(canvas, center, {innerR + 7, innerR + 7}, 0, -90.0, -90.0 + 360.0 * guide.progress, tickActive, 3, cv::LINE_AA);
         }
     }
 }
 
 cv::Mat render(const cv::Mat& frame,bool enrollment,const Guide& guide,bool valid,float score,float real,const std::string& device,const std::string& spoofDevice,cv::Point2f pose,bool complete=false) {
-    cv::Mat canvas(685,640,CV_8UC3,cv::Scalar(18,18,20));
-    const cv::Scalar white(248,248,250),muted(152,152,158),blue(255,190,95),green(89,199,52),warn(70,165,255),dim(62,62,68);
+    cv::Mat canvas(685,640,CV_8UC3,cv::Scalar(16,16,18));
+    const cv::Scalar white(248,248,250),muted(148,148,156),blue(255,196,110),green(89,199,52),warn(70,165,255),dim(56,56,62);
 
     // Header
-    centerText(canvas,"W I N D O W S L O O K",38,.52,muted,1);
-    centerText(canvas,complete?"Face ID is now set up.":enrollment?"Set Up Face ID":"Face diagnostic",80,.92,white,2);
+    centerText(canvas,"W I N D O W S L O O K",38,.50,muted,1);
+    centerText(canvas,complete?"Face ID Is Now Set Up":enrollment?"Set Up Face ID":"Face Diagnostic",80,.92,white,2);
 
-    // Circular webcam preview
+    // Circular webcam preview with subtle vignette border
     const cv::Point center(320,295);const int radius=152;const int side=2*radius;
     cv::Mat mirror;cv::flip(frame,mirror,1);
     int sz=std::min(mirror.cols,mirror.rows);cv::Rect crop((mirror.cols-sz)/2,(mirror.rows-sz)/2,sz,sz);
     cv::Mat preview;cv::resize(mirror(crop),preview,{side,side});
     cv::Mat mask(side,side,CV_8UC1,cv::Scalar(0));cv::circle(mask,{radius,radius},radius-1,cv::Scalar(255),-1,cv::LINE_AA);
     preview.copyTo(canvas(cv::Rect(center.x-radius,center.y-radius,side,side)),mask);
-    cv::circle(canvas,center,radius,valid?cv::Scalar(55,55,60):dim,1,cv::LINE_AA);
+
+    // Subtle dark bezel ring around camera circle
+    cv::circle(canvas,center,radius,cv::Scalar(36,36,40),2,cv::LINE_AA);
 
     if(enrollment){
         drawFaceIdRing(canvas, center, guide, valid, pose, complete);
         if(complete) {
+            drawCheckmarkBadge(canvas, {center.x, center.y + radius - 18}, 24);
             centerText(canvas,"First Face ID scan complete",538,.74,green,2);
-            centerText(canvas,"Saving encrypted biometric profile...",572,.52,muted,1);
+            centerText(canvas,"Your encrypted biometric profile is ready.",572,.52,muted,1);
         } else if (guide.count == 0) {
             centerText(canvas,"Position your face within the frame",536,.70,white,2);
             centerText(canvas,valid?(guide.holding?"Hold still to calibrate center":"Center your face inside the brackets"):"Move into the camera view",570,.54,guide.holding?green:muted,1);
@@ -497,9 +520,9 @@ overlay.SetFaceOffset(normX, normY);
             static bool broughtToFront=false;
             if(guide.update(valid,pose)){
                 captured.push_back(embedding);
-                if(captured.size()<9){ Beep(880, 45); }
+                if(captured.size()<9){  }
                 if(captured.size()==9){
-                    Beep(1046, 70); Beep(1318, 110);
+                     
                     save(captured,hash);cv::imshow(window,render(frame,true,guide,true,score,real,rec.device,spoof.device,pose,true));cap.release();cv::waitKey(850);cv::destroyWindow(window);
                     rec.report();spoof.report();std::cout<<"Research profile saved. Pose guidance is approximate; no certified liveness or authentication.\n";return 0;
                 }
@@ -569,6 +592,8 @@ overlay.SetFaceOffset(normX, normY);
     lf << "EXCEPTION: " << e.what() << "\n";
     std::cerr<<e.what()<<'\n';return 4;
 }}
+
+
 
 
 

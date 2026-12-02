@@ -38,7 +38,7 @@ sealed class MainForm : Form {
     bool locked, wakePending, verifying, suspended; Process? scanner;
     string Root => AppContext.BaseDirectory;
     string Profile => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WindowsLook", "mobilefacenet-v2.dpapi");
-    bool Valid => verifiedUtc is DateTimeOffset t && DateTimeOffset.UtcNow >= t && DateTimeOffset.UtcNow - t < TimeSpan.FromHours(24) && Environment.TickCount64 >= verifiedTick && Environment.TickCount64 - verifiedTick < 86400000;
+    bool HasEnrolledProfile => File.Exists(Profile) || File.Exists(@"C:\ProgramData\WindowsLook\mobilefacenet-v2.dpapi"); bool Valid => verifiedUtc is DateTimeOffset t && DateTimeOffset.UtcNow >= t && DateTimeOffset.UtcNow - t < TimeSpan.FromHours(24) && Environment.TickCount64 >= verifiedTick && Environment.TickCount64 - verifiedTick < 86400000;
     public MainForm() {
         Text = "Settings — WindowsLook Face Unlock";
         Icon = appIcon;
@@ -392,7 +392,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
                 }
             }
         };
-        verify.Click += async (_,_) => await VerifyAsync(); enroll.Click += async (_,_) => { Write("Launching SYSTEM lock-screen face enrollment..."); bool sysOk = await WindowsLookVaultClient.EnrollSystemFaceAsync(); Write(sysOk ? "SYSTEM lock-screen face profile saved." : "SYSTEM face enrollment cancelled or failed (ensure WindowsLook runs as Admin)."); }; test.Click += async (_,_) => await ScanAsync(false);
+        verify.Click += async (_,_) => await VerifyAsync(); enroll.Click += async (_,_) => { Write("Launching SYSTEM lock-screen face enrollment..."); bool sysOk = await WindowsLookVaultClient.EnrollSystemFaceAsync(); Write(sysOk ? "SYSTEM lock-screen face profile saved." : "SYSTEM face enrollment cancelled or failed (ensure WindowsLook runs as Admin)."); RefreshState(); }; test.Click += async (_,_) => await ScanAsync(false);
         setPwd.Click += (_,_) => {
             if (WindowsLookVaultClient.ShowPasswordDialog(this, out var err)) {
                 // Verified via Windows Hello before setting password
@@ -445,7 +445,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         bool faceDisabled = File.Exists(@"C:\ProgramData\WindowsLook\disabled.flag"); string next = locked || suspended ? "Session unavailable" : Valid ? $"{(faceDisabled ? "Face Unlock: DISABLED" : "Face Unlock: ENABLED")}  •  Hello verified ({Math.Max(0,24-(DateTimeOffset.UtcNow-verifiedUtc!.Value).TotalHours):F1} hrs remaining)" : $"{(faceDisabled ? "Face Unlock: DISABLED" : "Face Unlock: ENABLED")}  •  Windows Hello required";
         if(state.Text!=next) state.Text=next;
         bool idle = !locked && !suspended && scanner == null && !verifying;
-        verify.Enabled = idle; setPwd.Enabled = idle && Valid; toggleFaceId.Enabled = idle && Valid; enroll.Enabled = idle && Valid; test.Enabled = idle && Valid && File.Exists(Profile); clear.Enabled = idle && Valid; preview.Enabled = idle && Valid; camera.Enabled = idle && Valid; cpuOnly.Enabled = idle && Valid; pillEnabled.Enabled = idle && Valid; revoke.Enabled = !locked && !suspended && Valid;
+        verify.Enabled = idle; setPwd.Enabled = idle && Valid; toggleFaceId.Enabled = idle && Valid; enroll.Enabled = idle && Valid; test.Enabled = idle && Valid && HasEnrolledProfile; clear.Enabled = idle && Valid; preview.Enabled = idle && Valid; camera.Enabled = idle && Valid; cpuOnly.Enabled = idle && Valid; pillEnabled.Enabled = idle && Valid; revoke.Enabled = !locked && !suspended && Valid;
         trayVerify.Enabled=verify.Enabled; trayEnroll.Enabled=enroll.Enabled; trayTest.Enabled=test.Enabled; trayCancel.Enabled=scanner!=null && !locked && !suspended;
         if(!locked && !suspended && pillEnabled.Checked && scanner!=null) {
             pill.SetStatus(enrollmentActive ? "Face enrollment" : "Face diagnostic", enrollmentActive ? "Follow the pose guide\nHold still to capture" : "Looking for your face\nLocal recognition");
@@ -497,7 +497,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         finally { verifying=false; RefreshState(); }
     }
     async Task ScanAsync(bool enrollment) {
-        if(!Valid || locked || suspended || scanner!=null || verifying || (!enrollment && !File.Exists(Profile))) return;
+        if(!Valid || locked || suspended || scanner!=null || verifying || (!enrollment && !HasEnrolledProfile)) return;
         var psi = new ProcessStartInfo { FileName=Path.Combine(Root,"windowslook_ml.exe"), UseShellExecute=false, RedirectStandardOutput=true, RedirectStandardError=true, CreateNoWindow=true, WorkingDirectory=Root };
         psi.ArgumentList.Add(enrollment?"enroll":"match"); psi.ArgumentList.Add("--camera"); psi.ArgumentList.Add(camera.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
         if(cpuOnly.Checked) psi.ArgumentList.Add("--cpu");
