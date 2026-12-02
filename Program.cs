@@ -416,7 +416,7 @@ hints.SetToolTip(revoke, "End the current 24-hour verification window.");const s
         var open = new ToolStripMenuItem("Open WindowsLook"); open.Click += (_,_) => OpenSettings();
         trayVerify.Click += async (_,_) => { OpenSettings(); await VerifyAsync(); };
         trayEnroll.Click += async (_,_) => await ScanAsync(true);
-        traytest.Click += async (_,_) => {
+        trayTest.Click += async (_,_) => {
     Write("Launching SYSTEM face diagnostic...");
     bool matchOk = await WindowsLookVaultClient.MatchSystemFaceAsync();
     Write(matchOk ? "Face diagnostic completed (match verified)." : "Face diagnostic ended without match or was cancelled.");
@@ -1021,4 +1021,5 @@ public static System.Threading.Tasks.Task<bool> MatchSystemFaceAsync() =>
         }
     }
 }
+
 
