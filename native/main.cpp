@@ -437,8 +437,9 @@ int main(int argc,char**argv){
     if (verifyOnce) {
         std::ofstream lf("C:\\ProgramData\\WindowsLook\\verify.log", std::ios::trunc);
         lf << "verify-once started cam_init_ms=" << camInitMs << "\n"; { HANDLE hInit = CreateFileW(L"C:\\ProgramData\\WindowsLook\\status\\hint.txt", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); if (hInit != INVALID_HANDLE_VALUE) { DWORD w = 0; const char* initTxt = "Looking for your face."; WriteFile(hInit, initTxt, 22, &w, nullptr); CloseHandle(hInit); } }
-    } else if (enrollment) {
+        } else {
         cv::namedWindow(window,cv::WINDOW_AUTOSIZE);
+        if (!enrollment) overlay.Start();
     }
 
     auto deadline=Clock::now()+std::chrono::seconds(enrollment?180:(verifyOnce?12:15));int streak=0;float best=-1;Vec liveScores;
@@ -589,23 +590,48 @@ overlay.SetFaceOffset(normX, normY);
                 streak = std::max(0, streak - 1);
             }
             Sleep(15);
-        } else {
+                } else {
+            static bool diagBroughtToFront = false;
             if(valid){
                 for(auto& k:known)score=std::max(score,dot(k,embedding));
                 best=std::max(best,score);
                 liveScores.push_back(real);
-                streak++;
-                if(streak>=10){
-                    cap.release();rec.report();spoof.report();
-                    auto sorted=liveScores;std::sort(sorted.begin(),sorted.end());
-                    std::cout<<"Diagnostic complete. Best similarity="<<best<<" latest liveness estimate="<<real
-                        <<" median liveness estimate="<<sorted[sorted.size()/2]<<" frames="<<sorted.size()<<". No authentication performed.\n";
-                    return 0;
-                }
+                if(score >= 0.44f && real >= 0.002f) streak++;
+                else streak = std::max(0, streak - 1);
             } else {
-                streak=0;
+                streak = 0;
             }
-            Sleep(15);
+
+            cv::imshow(window, render(frame, false, guide, valid, score, real, rec.device, spoof.device, pose));
+            if(!diagBroughtToFront){
+                HWND hw = FindWindowA(nullptr, window.c_str());
+                if(hw){
+                    SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetForegroundWindow(hw);
+                    diagBroughtToFront = true;
+                }
+            }
+
+            if(streak >= 8){
+                overlay.SetState(WindowsLookAnimState::Found);
+                cv::imshow(window, render(frame, false, guide, true, score, real, rec.device, spoof.device, pose, true));
+                cap.release();
+                cv::waitKey(900);
+                cv::destroyWindow(window);
+                overlay.Stop();
+                rec.report(); spoof.report();
+                auto sorted = liveScores; std::sort(sorted.begin(), sorted.end());
+                std::cout << "Diagnostic complete. Best similarity=" << best << " latest liveness estimate=" << real
+                    << " median liveness estimate=" << sorted[sorted.size() / 2] << " frames=" << sorted.size() << ". No authentication performed.\n";
+                return 0;
+            }
+            int key = cv::waitKey(20) & 255;
+            if(key == 27){
+                cap.release();
+                cv::destroyWindow(window);
+                overlay.Stop();
+                return 3;
+            }
         }
     }
     if(verifyOnce){
@@ -616,12 +642,13 @@ overlay.SetFaceOffset(normX, normY);
         overlay.Stop();
         return 1;
     }
-    std::cout<<"No completed diagnostic. Existing profile unchanged.\n";return 3;
+    if(!enrollment && !verifyOnce){ overlay.SetState(WindowsLookAnimState::NotFound); Sleep(500); overlay.Stop(); cv::destroyWindow(window); } std::cout<<"No completed diagnostic. Existing profile unchanged.\n";return 3;
 }catch(const std::exception&e){
     std::ofstream lf("C:\\ProgramData\\WindowsLook\\verify.log", std::ios::app);
     lf << "EXCEPTION: " << e.what() << "\n";
     std::cerr<<e.what()<<'\n';return 4;
 }}
+
 
 
 
